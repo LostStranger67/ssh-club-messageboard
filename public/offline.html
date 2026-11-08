@@ -35,8 +35,65 @@
     --font-size-lg: 16px;
 }
 
-/* GREEN theme (Classic) */
+/* === BEGIN GENERATED THEMES (tools/sync-offline-themes.py) === */
+/* ===== SWITCHER BUTTONS ===== */
+/* These are deliberately left at the browser's default button shape: the
+   original markup was a row of plain <button> elements and that is what
+   people are used to. Do NOT set width/height/padding/border-width here --
+   any of them changes the size. Spacing comes from the natural inline flow
+   (the whitespace between the buttons), which is what produced the original
+   gaps. Only colour and cursor are themed. */
+.theme-btn {
+    cursor: pointer;
+    vertical-align: middle;
+}
+
+.theme-btn.active {
+    box-shadow: 0 0 8px var(--color-accent);
+}
+
+/* Themes that want a ring instead of a flat fill (e.g. asphalt: black tile
+   with yellow outline). --theme-swatch-outline is optional. */
+.theme-btn[data-outline] {
+    outline: 2px solid var(--theme-swatch-outline);
+    outline-offset: -2px;
+}
+
+/* The footer sits directly under the last post. It has no styling of its own
+   by design (it never had any), but it needs breathing room above it or the
+   buttons crowd the last card. */
+.site-footer {
+    margin-top: 20px;
+    padding-bottom: 20px;
+}
+
+/* ===== DEFAULT (no data-theme set, or an unknown name) ===== */
+:root {
+    --color-bg: rgb(15, 15, 0);
+    --color-text-primary: rgb(0, 220, 0);
+    --color-text-secondary: rgb(70, 100, 70);
+    --color-accent: rgb(0, 200, 0);
+    --color-accent-bright: rgb(0, 240, 0);
+    --color-error: rgb(210, 0, 0);
+    --color-border: rgb(0, 200, 0);
+    --color-secondary-border: rgb(0, 150, 100);
+    --color-signature: rgb(150, 0, 100);
+    --color-bg-subtle-glow: rgb(0, 25, 10);
+    /* Base styles (font, spacing, etc.) */
+    --font-family: 'OCR-A', 'Courier New', monospace;
+    --font-size-base: 16px;
+    --font-size-sm: 14px;
+    --spacing-unit: 10px;
+    --border-radius: 0px;
+    --border-width: 1px;
+    --padding: 10px;
+    --font-size-lg: 16px;
+}
+
 [data-theme="green"] {
+    /* --- switcher metadata (read by theme.js) --- */
+    --theme-label: "Matrix Hacker Green - Classic SSH Club";
+    --theme-swatch: #00cc00;
     --color-bg: rgb(15, 15, 0);
     --color-text-primary: rgb(0, 220, 0);
     --color-text-secondary: rgb(70, 100, 70);
@@ -49,8 +106,10 @@
     --color-bg-subtle-glow: rgb(0, 25, 10);
 }
 
-/* RED theme (Refined for contrast and aesthetic) */
 [data-theme="red"] {
+    /* --- switcher metadata (read by theme.js) --- */
+    --theme-label: "Critical Error Red - Cyber criminal Edition";
+    --theme-swatch: #ff3232;
     --color-bg: rgb(20, 0, 0); /* Darker, true red tint instead of purple */
     --color-text-primary: rgb(255, 50, 50); /* Brightened for readability */
     --color-text-secondary: rgb(150, 60, 60);
@@ -63,8 +122,10 @@
     --color-bg-subtle-glow: rgb(40, 0, 0);
 }
 
-/* BLUE theme (Refined to fix low-contrast readability issues) */
 [data-theme="blue"] {
+    /* --- switcher metadata (read by theme.js) --- */
+    --theme-label: "Sleep destroying blue light - Color of wine in ancient Greece";
+    --theme-swatch: #0088ff;
     --color-bg: rgb(0, 10, 25); /* Deep ocean blue */
     --color-text-primary: rgb(100, 200, 255); /* CRT Cyan-Blue, much easier to read */
     --color-text-secondary: rgb(60, 90, 120);
@@ -77,51 +138,45 @@
     --color-bg-subtle-glow: rgb(0, 20, 40);
 }
 
-/* === NEW THEMES === */
+[data-theme="asphalt"] {
+    /* --- switcher metadata (read by theme.js) --- */
+    --theme-label: "Asphalt - The city shows you where to go";
+    --theme-swatch: #0d0e10;
+    --theme-swatch-outline: #ffc400;
 
-/* AMBER theme (Classic Unix/Terminal aesthetic) */
-[data-theme="amber"] {
-    --color-bg: rgb(20, 10, 0);
-    --color-text-primary: rgb(255, 176, 0);
-    --color-text-secondary: rgb(150, 100, 0);
-    --color-accent: rgb(200, 130, 0);
-    --color-accent-bright: rgb(255, 200, 50);
-    --color-error: rgb(255, 50, 50);
-    --color-border: rgb(200, 130, 0);
-    --color-secondary-border: rgb(255, 80, 0); /* Deep orange */
-    --color-signature: rgb(0, 255, 150); /* Mint green signature */
-    --color-bg-subtle-glow: rgb(40, 20, 0);
+    /* Wet asphalt after rain: near-black with a cold blue sheen, not a flat
+       grey. Slightly lifted so text has something to sit on. */
+    --color-bg: rgb(18, 20, 23);
+
+    /* Sodium-vapour road paint. The one colour the city gives you, and it
+       only ever tells you where to go. */
+    --color-text-primary: rgb(255, 196, 0);
+
+    /* Weathered concrete -- present but receding. */
+    --color-text-secondary: rgb(122, 126, 130);
+
+    /* Painted lane markings, worn at the edges. */
+    --color-accent: rgb(214, 164, 0);
+    --color-accent-bright: rgb(255, 214, 51);
+
+    /* Brake lights in the rain. */
+    --color-error: rgb(240, 82, 66);
+
+    /* Kerb lines and hazard paint. */
+    --color-border: rgb(92, 88, 60);
+    --color-secondary-border: rgb(58, 62, 66);
+
+    /* Rust bleeding through the concrete. */
+    --color-signature: rgb(176, 88, 36);
+
+    /* Standing water under a streetlight. */
+    --color-bg-subtle-glow: rgb(28, 30, 32);
 }
 
-/* SYNTHWAVE theme (Neon Cyberpunk vibes) */
-[data-theme="synthwave"] {
-    --color-bg: rgb(15, 5, 25); /* Dark purple */
-    --color-text-primary: rgb(255, 100, 255); /* Hot pink text */
-    --color-text-secondary: rgb(120, 60, 140);
-    --color-accent: rgb(0, 255, 255); /* Cyan accents */
-    --color-accent-bright: rgb(150, 255, 255);
-    --color-error: rgb(255, 200, 0);
-    --color-border: rgb(255, 0, 200);
-    --color-secondary-border: rgb(0, 255, 255);
-    --color-signature: rgb(255, 255, 0); /* Electric yellow */
-    --color-bg-subtle-glow: rgb(40, 0, 60);
-}
-
-/* MONO theme (Minimalist High-Contrast) */
-[data-theme="mono"] {
-    --color-bg: rgb(10, 10, 10); /* Almost black */
-    --color-text-primary: rgb(220, 220, 220); /* Crisp off-white */
-    --color-text-secondary: rgb(100, 100, 100);
-    --color-accent: rgb(180, 180, 180);
-    --color-accent-bright: rgb(255, 255, 255);
-    --color-error: rgb(255, 80, 80);
-    --color-border: rgb(150, 150, 150);
-    --color-secondary-border: rgb(80, 80, 80);
-    --color-signature: rgb(255, 255, 0); /* Classic yellow marker */
-    --color-bg-subtle-glow: rgb(30, 30, 30);
-}
-/* MIKU theme (Hatsune Miku - Vocaloid) */
 [data-theme="miku"] {
+    /* --- switcher metadata (read by theme.js) --- */
+    --theme-label: "Miku - SEKAAAAAAIII DEEEE";
+    --theme-swatch: #39c5bb;
     --color-bg: rgb(10, 20, 25); /* Dark blueish-black */
     --color-text-primary: rgb(150, 240, 240); /* Light cyan for readability */
     --color-text-secondary: rgb(80, 120, 130);
@@ -134,8 +189,10 @@
     --color-bg-subtle-glow: rgb(0, 40, 50);
 }
 
-/* DARK ACADEMIA theme (Ivy League library at midnight) */
 [data-theme="dark-academia"] {
+    /* --- switcher metadata (read by theme.js) --- */
+    --theme-label: "Dark Academia - Ivy League at Midnight";
+    --theme-swatch: #5c4a3d;
     --color-bg: #1a1612;
     --color-text-primary: #d4c5a9;
     --color-text-secondary: #7a6f5f;
@@ -148,23 +205,43 @@
     --color-bg-subtle-glow: #2a2420;
 }
 
-/* CHERRY BLOSSOM theme (Soft peach base with vivid cherry sakura accents)
-   Flavor: かわいい~~~ */
 [data-theme="cherryblossom"] {
-    --color-bg: #fde3d8;                 /* Warm peachy-cream background */
-    --color-text-primary: #3d1b24;        /* Deep cherry/plum bark for strong readability */
-    --color-text-secondary: #9c6b76;      /* Muted rose-wood */
-    --color-accent: #d84a75;              /* Vibrant cherry pink */
-    --color-accent-bright: #ff3366;       /* Radiant neon blossom pink */
-    --color-error: #c92a2a;               /* Crisp crimson */
-    --color-border: #f3a6b8;              /* Soft petal pink border */
-    --color-secondary-border: #ffccd5;    /* Pale blossom glow */
-    --color-signature: #6a9955;           /* Fresh matcha leaf green for contrast */
-    --color-bg-subtle-glow: #f6cfc2;      /* Deeper peach highlight glow */
+    /* --- switcher metadata (read by theme.js) --- */
+    --theme-label: "Cherry Blossom - かわいい~~~";
+    --theme-swatch: linear-gradient(45deg, #ffccd5, #d84a75);
+
+    /* Night in Tokyo, not daylight. Deep plum-black with a warm magenta cast
+       so the pink reads as neon rather than as pastel paper. */
+    --color-bg: #1a0e14;
+
+    /* Blossom lit from below -- pale pink, not white, so it stays in key. */
+    --color-text-primary: #ffd9e2;
+
+    /* Distant petals in shadow. */
+    --color-text-secondary: #b07f8e;
+
+    /* Vibrant cherry pink, kept saturated against the dark. */
+    --color-accent: #ff5c8a;
+    --color-accent-bright: #ff8fb0;
+
+    /* Crisp crimson, lifted so it reads on plum-black. */
+    --color-error: #ff4d5e;
+
+    /* Branch bark catching the streetlight. */
+    --color-border: #7d3f56;
+    --color-secondary-border: #4d2233;
+
+    /* Fresh matcha leaf green for contrast -- the one cool note. */
+    --color-signature: #7fbf6a;
+
+    /* Warm neon spill on wet pavement. */
+    --color-bg-subtle-glow: #2a1520;
 }
 
-/* CYBERDECK theme (90s Retro Workstation) */
 [data-theme="cyberdeck"] {
+    /* --- switcher metadata (read by theme.js) --- */
+    --theme-label: "Cyberdeck OS - 90s Retro Workstation";
+    --theme-swatch: #00e5ff;
     --color-bg: #151d21;
     --color-text-primary: #ff9d3b;
     --color-text-secondary: #00e5ff;
@@ -187,6 +264,7 @@
     --cd-motd: #ff8800;                /* MOTD pill */
     --cd-motd-glow: rgba(255, 136, 0, 0.4);
 }
+/* === END GENERATED THEMES === */
 
 
 * {
@@ -450,25 +528,6 @@ pre {
     font-size: var(--font-size-sm);
 }
 
-.theme-buttons {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-    justify-content: center;
-}
-
-.theme-btn {
-    width: 24px;
-    height: 24px;
-    padding: 0;
-    border: var(--border-width) solid var(--color-border);
-    cursor: pointer;
-}
-
-.theme-btn.active {
-    border-color: var(--color-accent-bright);
-    box-shadow: 0 0 8px var(--color-accent);
-}
 
 /* offline status box reuses the form container look */
 #offlineBox .status-line {
@@ -482,46 +541,202 @@ pre {
 
     </style>
     <script>
+// === BEGIN GENERATED THEME SCRIPT (tools/sync-offline-themes.py) === 
 // theme.js – apply theme, store preference, expose setTheme()
+//
+// themes.css is the single source of truth. This file does not hold a list of
+// theme names: it reads the [data-theme="..."] blocks out of the stylesheet at
+// runtime and builds the switcher buttons from them. Adding a theme therefore
+// means adding one block to themes.css and nothing else -- the buttons, the
+// allowlist and the styles cannot drift apart.
 (function() {
-  // The only values master.css defines styles for — anything else falls
-  // back to the default so a typo can't leave the page with no theme vars.
-  const KNOWN_THEMES = [
-    'green', 'red', 'blue', 'amber', 'synthwave',
-    'mono', 'miku', 'dark-academia', 'cherryblossom',
-    'cyberdeck',
-  ];
+  var DEFAULT_THEME = 'green';
 
-  // 1. Read stored preference, default to 'green'
-  let stored = localStorage.getItem('theme');
-  if (!stored || !KNOWN_THEMES.includes(stored)) stored = 'green';
+  // Filled in by loadThemes() once the stylesheet has been read.
+  var themes = [];      // [{ name, label, swatch }]
+  var known = [];       // just the names, for validation
 
-  // 2. Apply immediately (before body renders)
-  document.documentElement.setAttribute('data-theme', stored);
+  // ---------------------------------------------------------------------
+  // Read theme definitions out of themes.css
+  // ---------------------------------------------------------------------
+  // Walks every stylesheet rule looking for [data-theme="x"] selectors and
+  // pulls --theme-label / --theme-swatch out of each. Same-origin sheets can
+  // be read via cssRules; a cross-origin sheet throws and is skipped.
+  function loadThemes() {
+    var found = [];
+    var seen = {};
 
-  // 3. Expose a global function for the switcher
+    for (var i = 0; i < document.styleSheets.length; i++) {
+      var sheet = document.styleSheets[i];
+      var rules;
+      try {
+        rules = sheet.cssRules;
+      } catch (e) {
+        continue; // cross-origin, can't inspect
+      }
+      if (!rules) continue;
+
+      for (var j = 0; j < rules.length; j++) {
+        var rule = rules[j];
+        if (!rule.selectorText) continue;
+
+        var m = rule.selectorText.match(/^\[data-theme=["']([^"']+)["']\]$/);
+        if (!m) continue;
+
+        var name = m[1];
+        if (seen[name]) continue;
+        seen[name] = true;
+
+        var style = rule.style;
+        var label = style.getPropertyValue('--theme-label').trim();
+        var swatch = style.getPropertyValue('--theme-swatch').trim();
+        var outline = style.getPropertyValue('--theme-swatch-outline').trim();
+
+        // Strip the surrounding quotes CSS requires for string-ish values.
+        label = label.replace(/^["']|["']$/g, '');
+
+        found.push({
+          name: name,
+          label: label || name,
+          swatch: swatch || '#888888',
+          outline: outline || ''
+        });
+      }
+    }
+
+    return found;
+  }
+
+  // ---------------------------------------------------------------------
+  // Build the switcher buttons
+  // ---------------------------------------------------------------------
+  function buildSwitcher() {
+    var containers = document.querySelectorAll('.theme-buttons');
+    if (!containers.length) return;
+
+    for (var c = 0; c < containers.length; c++) {
+      var box = containers[c];
+      box.innerHTML = '';
+
+      for (var t = 0; t < themes.length; t++) {
+        var theme = themes[t];
+        var btn = document.createElement('button');
+        btn.className = 'theme-btn';
+        btn.setAttribute('data-theme', theme.name);
+        btn.setAttribute('title', theme.label);
+        btn.style.background = theme.swatch;
+        if (theme.outline) {
+          // Ring-style swatch (black tile, coloured outline). The colour is
+          // applied by the .theme-btn[data-outline] rule in themes.css.
+          btn.setAttribute('data-outline', '');
+          btn.style.setProperty('--theme-swatch-outline', theme.outline);
+        }
+        btn.addEventListener('click', makeHandler(theme.name));
+        box.appendChild(btn);
+
+        // The original hand-written buttons were separated by newlines in the
+        // markup, and those whitespace text nodes are what produced the gaps
+        // between them. Built nodes have no such separators, so add one
+        // explicitly to keep the same spacing.
+        if (t < themes.length - 1) box.appendChild(document.createTextNode(' '));
+      }
+    }
+  }
+
+  // onclick via addEventListener rather than an inline attribute, so a theme
+  // name containing a quote can't break out of the markup.
+  function makeHandler(name) {
+    return function() { window.setTheme(name); };
+  }
+
+  // ---------------------------------------------------------------------
+  // Apply + persist
+  // ---------------------------------------------------------------------
+  function applyTheme(name) {
+    document.documentElement.setAttribute('data-theme', name);
+  }
+
+  function updateSwitcherUI(theme) {
+    var select = document.getElementById('themeSelect');
+    if (select) select.value = theme;
+
+    var btns = document.querySelectorAll('.theme-btn');
+    for (var i = 0; i < btns.length; i++) {
+      var active = btns[i].getAttribute('data-theme') === theme;
+      btns[i].classList.toggle('active', active);
+    }
+  }
+
+  // 1. Read stored preference, fall back to the default.
+  //    Validation against `known` happens after the stylesheet is read, so
+  //    the attribute is set optimistically here and corrected below if the
+  //    stored name turns out not to exist.
+  var stored = localStorage.getItem('theme') || DEFAULT_THEME;
+  applyTheme(stored);
+
+  // 2. Expose the switcher. Safe to call before themes are loaded: it just
+  //    validates against whatever is known so far.
   window.setTheme = function(themeName) {
-    if (!themeName || !KNOWN_THEMES.includes(themeName)) return;
-    document.documentElement.setAttribute('data-theme', themeName);
+    if (!themeName) return;
+    if (known.length && known.indexOf(themeName) === -1) return;
+    applyTheme(themeName);
     localStorage.setItem('theme', themeName);
-    // Also update the dropdown/buttons so they reflect the change
     updateSwitcherUI(themeName);
   };
 
-  // 4. Helper to sync the UI with the current theme (called after DOM ready)
-  function updateSwitcherUI(theme) {
-    const select = document.getElementById('themeSelect');
-    if (select) select.value = theme;
-    const btns = document.querySelectorAll('.theme-btn');
-    btns.forEach(btn => btn.classList.toggle('active', btn.dataset.theme === theme));
+  // 3. Once the stylesheets and DOM are ready, read the theme list, build the
+  //    buttons, and re-validate the stored preference against it.
+  //
+  //    Timing matters here. themes.css is reached through a chain of @imports
+  //    (page -> indexpage.css -> master.css -> themes.css), and a nested
+  //    @import is not guaranteed to be parsed into document.styleSheets by the
+  //    time DOMContentLoaded fires -- that only waits for the top-level <link>.
+  //    Reading too early yields zero themes and therefore zero buttons, so we
+  //    wait for window.load (all stylesheets settled) and retry briefly if the
+  //    sheet still isn't there.
+  function init(attempt) {
+    attempt = attempt || 0;
+    themes = loadThemes();
+
+    if (!themes.length && attempt < 20) {
+      // Stylesheet not parsed yet; try again shortly.
+      setTimeout(function() { init(attempt + 1); }, 50);
+      return;
+    }
+
+    known = themes.map(function(t) { return t.name; });
+
+    // A stored theme that no longer exists would leave the page with no
+    // variables applied at all, so fall back to the default.
+    if (known.length && known.indexOf(stored) === -1) {
+      stored = DEFAULT_THEME;
+      applyTheme(stored);
+      localStorage.setItem('theme', stored);
+    }
+
+    buildSwitcher();
+    updateSwitcherUI(stored);
   }
 
-  // 5. When DOM is ready, sync UI controls
-  document.addEventListener('DOMContentLoaded', function() {
-    const current = document.documentElement.getAttribute('data-theme') || 'green';
-    updateSwitcherUI(current);
-  });
+  function start() {
+    // window.load fires after every stylesheet (including nested @imports)
+    // has finished loading. Fall back to DOMContentLoaded if load already
+    // happened, and to a bare call if neither fires.
+    if (document.readyState === 'complete') {
+      init();
+    } else {
+      window.addEventListener('load', function() { init(); });
+      // Safety net: if load is delayed by something slow, still try once the
+      // DOM is ready -- init() retries on its own if the sheet is missing.
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', function() { init(); });
+      }
+    }
+  }
+
+  start();
 })();
+// === END GENERATED THEME SCRIPT ===
 
     </script>
 </head>
@@ -552,33 +767,7 @@ pre {
 
     <footer class="site-footer">
         <div class="footer-inner">
-            <div class="theme-buttons">
-                <button class="theme-btn" data-theme="green" onclick="setTheme('green')" style="background: #00cc00;"
-                    title="Matrix Hacker Green - Classic SSH Club"></button>
-                <button class="theme-btn" data-theme="red" onclick="setTheme('red')" style="background: #ff3232;"
-                    title="Critical Error Red - Cyber criminal Edition"></button>
-                <button class="theme-btn" data-theme="blue" onclick="setTheme('blue')" style="background: #0088ff;"
-                    title="Sleep destroying blue light - Color of wine in ancient Greece"></button>
-
-                <!-- New Themes -->
-                <button class="theme-btn" data-theme="amber" onclick="setTheme('amber')" style="background: #ffb000;"
-                    title="Amber CRT - Old School Unix Terminal"></button>
-                <button class="theme-btn" data-theme="synthwave" onclick="setTheme('synthwave')"
-                    style="background: linear-gradient(45deg, #ff00ff, #00ffff);"
-                    title="Programming socks - Neon Cyberpunk"></button>
-                <button class="theme-btn" data-theme="mono" onclick="setTheme('mono')" style="background: #ffffff;"
-                    title="Monochrome - Epic Minimalist"></button>
-                <button class="theme-btn" data-theme="miku" onclick="setTheme('miku')" style="background: #39c5bb;"
-                    title="Miku - SEKAAAAAAIII DEEEE"></button>
-                <button class="theme-btn" data-theme="dark-academia" onclick="setTheme('dark-academia')" style="background: #5c4a3d;"
-                    title="Dark Academia - Ivy League at Midnight"></button>
-                <button class="theme-btn" data-theme="cherryblossom" onclick="setTheme('cherryblossom')"
-                    style="background: linear-gradient(45deg, #ffccd5, #d84a75);"
-                    title="Cherry Blossom - かわいい~~~"></button>
-                <button class="theme-btn" data-theme="cyberdeck" onclick="setTheme('cyberdeck')"
-                    style="background: #00e5ff;"
-                    title="Cyberdeck OS - 90s Retro Workstation"></button>
-            </div>
+            <div class="theme-buttons"></div>
         </div>
     </footer>
 </body>
