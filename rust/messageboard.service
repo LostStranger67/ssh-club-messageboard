@@ -1,0 +1,32 @@
+# TEMPLATE ONLY — adjust paths/users for the target host, then:
+#   sudo cp rust/messageboard.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now messageboard
+# The radio service (messageboard-radio) is unchanged and still runs as
+# its own unit; the Rust backend proxies /radio/api/* to it on loopback.
+
+[Unit]
+Description=SSH Club Messageboard (Rust, port 3000)
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/ssh-club-messageboard
+Environment=MESSAGEBOARD_ROOT=/opt/ssh-club-messageboard
+Environment=BIND_ADDR=127.0.0.1:3000
+# Secondary storage (main machine, reachable over the VPN). Remove these
+# two lines to run local-only.
+Environment=STORAGE_SECONDARY_URL=http://10.8.0.2:9000/uploads
+Environment=STORAGE_SECONDARY_AUTH_HEADER=Authorization
+# NOTE: the value must be quoted — systemd splits unquoted
+# Environment= values at spaces, so `Bearer <token>` would arrive
+# as just `Bearer` and every push would 401.
+Environment=STORAGE_SECONDARY_AUTH_VALUE="Bearer <shared token — see secondary/>"
+Environment=STORAGE_CACHE_MAX_BYTES=5GiB
+ExecStart=/opt/ssh-club-messageboard/rust/target/release/messageboard
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

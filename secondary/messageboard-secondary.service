@@ -1,0 +1,27 @@
+# TEMPLATE ONLY — secondary file store on the HOME (this) machine.
+#   sudo cp secondary/messageboard-secondary.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now messageboard-secondary
+# Binds to the WireGuard interface only; the Rust board on oracle-proxy
+# reaches it as STORAGE_SECONDARY_URL=http://10.8.0.2:9000/uploads
+
+[Unit]
+Description=Messageboard secondary file storage (PUT/GET/HEAD/DELETE)
+After=network.target
+
+[Service]
+Type=simple
+User=fatih
+Group=fatih
+WorkingDirectory= /home/<username>/messageboard
+Environment=SECONDARY_BIND=10.8.0.2:9000
+Environment=SECONDARY_ROOT= /home/<username>/secondary-storage
+Environment=SECONDARY_PREFIX=/uploads
+Environment=SECONDARY_TOKEN=REDACTED-TOKEN
+# SECONDARY_TOKEN is set by the deploy step (see MIGRATION.md); the board
+# unit carries the matching STORAGE_SECONDARY_AUTH_VALUE.
+ExecStart=/usr/bin/python3  /home/<username>/messageboard/secondary/secondary_server.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

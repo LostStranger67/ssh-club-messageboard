@@ -1,0 +1,26 @@
+# TEMPLATE ONLY — adjust paths/users for the target host, then:
+#   sudo cp radio-rust/messageboard-radio.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now messageboard-radio
+# WorkingDirectory stays the radio/ tree (.env, catalog.db, uploads/,
+# normalized/, public/) — only the binary changes from the Node unit.
+
+[Unit]
+Description=DoNotEn.tr radio backend (Rust, port 3456)
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/ssh-club-messageboard/radio
+Environment=RADIO_ROOT=/opt/ssh-club-messageboard/radio
+Environment=BIND_ADDR=127.0.0.1:3456
+Environment=ORACLE_VPN_IP=10.8.0.1
+Environment=SSH_HOST=local
+# NOW_PLAYING_URL defaults to http://127.0.0.1:8000/status-json.xsl (local Icecast)
+ExecStart=/opt/ssh-club-messageboard/radio-rust/target/release/messageboard-radio
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

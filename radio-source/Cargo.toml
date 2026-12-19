@@ -1,0 +1,19 @@
+[package]
+name = "radio-source"
+version = "0.1.0"
+edition = "2021"
+
+# Drop-in replacement for the Liquidsoap source on oracle-proxy:
+# watches the music/jingle folders, takes telnet requests, re-encodes
+# tracks to MP3 192k and pushes them to Icecast. No audio decoding in
+# Rust (ffmpeg does the encode) and no HTTP/TLS crates (raw TCP).
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "time", "process"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

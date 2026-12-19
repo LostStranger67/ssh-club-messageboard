@@ -54,3 +54,11 @@ credits.json
 radio/init-db.js
 playlist_metadata.json
 radio/tools/
+
+# Rust build artifacts
+rust/target/
+radio-rust/target/
+
+# secondary storage data
+secondary-storage/
+radio-source/target/

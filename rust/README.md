@@ -1,0 +1,78 @@
+# Rust backend (`messageboard`)
+
+Replacement for the Node `index.js` board backend. Same HTTP API, same
+SQLite file (`messageboard.db`), same `public/` tree — the existing
+frontend works unchanged. The radio service has its own Rust port in `../radio-rust`
+(`messageboard-radio`), reached via the `/radio/api/*` proxy over
+loopback.
+
+## Why Rust here
+
+The target is the resource-constrained reverse-proxy host. Measured on a
+dev box: ~3.1 MiB release binary, ~6 MiB RSS idle, 2 Tokio worker threads,
+one serialized SQLite connection (WAL, 2 MiB page cache, no mmap).
+No Node runtime, no libvips/sharp, no bundled ffmpeg binary — thumbnails
+shell out to the system `ffmpeg` (argv array, never a shell).
+
+## Build & run
+
+```bash
+cd rust && cargo build --release
+MESSAGEBOARD_ROOT=/path/to/repo ./target/release/messageboard
+```
+
+`MESSAGEBOARD_ROOT` defaults to the working directory; `.env` is loaded
+from there (existing environment variables win). `BIND_ADDR` defaults to
+`127.0.0.1:$PORT` (3000) — on the proxy host that is exactly what the
+reverse proxy needs; set it explicitly if you want the old WireGuard
+bind. `DATABASE_PATH` defaults to `$MESSAGEBOARD_ROOT/messageboard.db`
+and is opened in place, so a cutover is: stop Node, start Rust.
+
+## Tiered upload storage
+
+Uploads live in `public/uploads/` (primary, local). The primary is a
+capped LRU cache — most recent files only, default **5 GiB** — backed by
+an optional **secondary file store** on the main machine.
+
+| Env | Default | Meaning |
+|---|---|---|
+| `STORAGE_SECONDARY_URL` | unset (local only) | `http://host[:port][/prefix]` of any plain HTTP file server that serves files by path |
+| `STORAGE_CACHE_MAX_BYTES` | `5GiB` | Primary cap (`5GiB`, `500MB`, or bare bytes) |
+| `STORAGE_CACHE_WRITE_THROUGH` | `true` | Cache secondary misses into the primary while streaming them |
+| `STORAGE_PUSH_ON_UPLOAD` | `true` | Push fresh uploads to the secondary in the background |
+| `STORAGE_CACHE_MIN_AGE_SECS` | `60` | Never evict files younger than this |
+| `STORAGE_SECONDARY_TIMEOUT_SECS` | `30` | Secondary request timeout |
+| `STORAGE_SECONDARY_AUTH_HEADER` / `_VALUE` | unset | e.g. `Authorization` / `Bearer …` (or `STORAGE_SECONDARY_BEARER_TOKEN`) |
+
+Behaviour:
+
+- **Hit** → stream from the primary, refresh its mtime (LRU touch).
+- **Miss** → fetch from the secondary, stream to the client (Range
+  forwarded), and tee the bytes into a `.fill-*` staging file that a
+  sweeper promotes into the primary once writes go quiet.
+- **Eviction** (primary over cap) → oldest files are pushed to the
+  secondary first; only a successful push (or no secondary configured)
+  allows the local delete, so eviction never loses data.
+- **Uploads** → land in the primary immediately, pushed to the secondary
+  in the background; startup backfills any primary file the secondary
+  doesn't have yet (HEAD probe, then PUT).
+- **Quarantine** (deleted posts) → local move + best-effort secondary
+  DELETE (servers without DELETE support are fine).
+
+The secondary only needs HTTP GET/HEAD (reads); PUT/DELETE are used when
+available. nginx, Caddy, `python3 -m http.server` (reads only), or any
+static file server works. To add a non-HTTP backend (S3, SMB, …),
+implement its GET/HEAD/PUT/DELETE behind `TieredStore` in
+`src/storage.rs` — handlers only ever call `storage.serve()` /
+`push_to_secondary()` / `delete_from_secondary()`.
+
+Notes / limits: secondary is HTTP only (put it on the WireGuard/VPN
+network, as the old backend was); request bodies to the radio proxy are
+buffered up to 32 MiB (radio uploads cap at 20 MiB); uploads are capped
+at 20 MiB, as before.
+
+## Deployment
+
+See `messageboard.service` (template) — copy to `/etc/systemd/system/`,
+adjust `WorkingDirectory`/`ExecStart`, `systemctl daemon-reload &&
+systemctl enable --now messageboard`. The radio unit is unchanged.

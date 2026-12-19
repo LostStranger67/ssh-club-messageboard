@@ -1,0 +1,30 @@
+# TEMPLATE ONLY — replaces liquidsoap.service on oracle-proxy.
+#   sudo cp radio-source/radio-source.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl disable --now liquidsoap
+#   sudo systemctl enable --now radio-source
+# Icecast is unchanged. Rollback: enable liquidsoap, disable radio-source.
+
+[Unit]
+Description=SSH-CLUB radio source (Rust, feeds Icecast /stream.mp3)
+After=network.target icecast2.service
+Wants=icecast2.service
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+Environment=MUSIC_DIR=/home/ubuntu/radio/music
+Environment=JINGLES_DIR=/home/ubuntu/radio/jingles
+Environment=ICECAST_ADDR=127.0.0.1:8000
+Environment=ICECAST_MOUNT=/stream.mp3
+# Put the Icecast source password here (same value as <source-password>
+# in /etc/icecast2/icecast.xml) — the binary refuses to start without it.
+Environment=ICECAST_SOURCE_PASSWORD=<from /etc/icecast2/icecast.xml>
+Environment=TELNET_BIND_ADDR=10.8.0.1:1234
+ExecStart=/opt/ssh-club-messageboard/radio-source/target/release/radio-source
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
