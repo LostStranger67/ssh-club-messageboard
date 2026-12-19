@@ -25,7 +25,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const ctx = canvas.getContext('2d');
     const streamUrl = '/stream';
 
-    let howl = null;
+    const audioEl = document.getElementById('stream-audio');
     let audioCtx = null;
     let analyser = null;
     let source = null;
@@ -38,18 +38,15 @@ document.addEventListener('DOMContentLoaded', () => {
     volumeSlider.addEventListener('input', () => {
         const vol = volumeSlider.value;
         localStorage.setItem('radio-volume', vol);
-        if (howl) howl.volume(sliderToVolume(parseInt(vol, 10)));
+        audioEl.volume = sliderToVolume(parseInt(vol, 10));
     });
 
-    // Create the Howl once; reuse it to avoid pool exhaustion
-    howl = new Howl({
-        src: [streamUrl],
-        html5: true,
-        format: ['mp3'],
-        volume: sliderToVolume(parseInt(volumeSlider.value, 10)),  // restored from localStorage if set
-        onloaderror: showPlayButton,
-        onend: showPlayButton
-    });
+    // Native <audio> for the live stream. Howler gated playback on
+    // `canplaythrough`, which a never-ending Icecast stream may never
+    // fire, so PLAY appeared to do nothing. A plain audio element
+    // starts on play() as soon as data is buffered.
+    audioEl.volume = sliderToVolume(parseInt(volumeSlider.value, 10));
+    audioEl.addEventListener('error', showPlayButton);
 
     function setupAudioContext() {
         if (audioCtx) return;
@@ -59,10 +56,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function connectAnalyser() {
-        if (analyser) {
-            const node = howl._sounds[0]._node;
-            if (source) source.disconnect();
-            source = audioCtx.createMediaElementSource(node);
+        // createMediaElementSource may only be called once per element;
+        // the element is never replaced, so connect it a single time.
+        if (analyser && !source) {
+            source = audioCtx.createMediaElementSource(audioEl);
             source.connect(analyser);
             analyser.connect(audioCtx.destination);
         }
@@ -106,24 +103,30 @@ document.addEventListener('DOMContentLoaded', () => {
         if (animFrame) cancelAnimationFrame(animFrame);
     }
 
-    // Reuse the same Howl; force live edge with cache-bust
-    playPauseBtn.addEventListener('click', () => {
-        // Stop previous stream if playing
-        if (howl.playing()) howl.stop();
+    function stopStream() {
+        audioEl.pause();
+        audioEl.removeAttribute('src');
+        audioEl.load();
+        showPlayButton();
+    }
 
-        // Force a fresh connection to the live edge
-        howl._src = [streamUrl + '?_=' + Date.now()];
+    playPauseBtn.addEventListener('click', () => {
+        // Toggle: stop if playing, otherwise start fresh at the live edge
+        if (!audioEl.paused && !audioEl.ended) { stopStream(); return; }
 
         setupAudioContext();
         if (audioCtx.state === 'suspended') audioCtx.resume();
 
-        howl.on('play', () => {
+        audioEl.volume = sliderToVolume(parseInt(volumeSlider.value, 10));
+        audioEl.src = streamUrl + '?_=' + Date.now();
+        audioEl.load();
+        audioEl.play().then(() => {
             connectAnalyser();
             drawVisualizer();
+        }).catch((err) => {
+            console.error('Stream playback failed:', err);
+            showPlayButton();
         });
-
-        howl.load();
-        howl.play();
         showVisualizer();
     });
 
