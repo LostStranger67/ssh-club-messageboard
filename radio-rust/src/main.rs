@@ -404,6 +404,9 @@ async fn delete_song(State(s): State<AppState>, headers: axum::http::HeaderMap,
         return err_resp(StatusCode::NOT_FOUND, "Song not found").into_response();
     };
     let deleted_dir = s.cfg.music_path.replace("music/", "deleted/");
+    if deleted_dir == s.cfg.music_path {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "ORACLE_MUSIC_PATH does not contain a music/ segment").into_response();
+    }
     let move_result = if s.cfg.is_local() {
         let _ = tokio::fs::create_dir_all(&deleted_dir).await;
         tokio::fs::rename(format!("{}{}", s.cfg.music_path, filename),

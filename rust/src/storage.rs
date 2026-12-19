@@ -105,13 +105,21 @@ impl TieredStore {
         let len = meta.len();
         // LRU touch: mtime is the recency signal eviction sorts by.
         if let Ok(f) = File::open(&path).await { let _ = f.set_modified(SystemTime::now()).await; }
+        if len == 0 {
+            return Ok(Some(Response::builder().status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime_for(key))
+                .header(header::CONTENT_LENGTH, "0")
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header("x-storage", "local")
+                .body(Body::empty()).unwrap()));
+        }
         let (start, end) = match range {
             Some(r) => match Self::parse_range(r, len) {
                 Some((s, e)) => (s, e.unwrap()),
                 None => return Ok(Some(Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE)
                     .header(header::CONTENT_RANGE, format!("bytes */{len}")).body(Body::empty()).unwrap())),
             },
-            None => (0, len.saturating_sub(1)),
+            None => (0, len - 1),
         };
         let mut file = File::open(&path).await?;
         tokio::io::AsyncSeekExt::seek(&mut file, io::SeekFrom::Start(start)).await?;

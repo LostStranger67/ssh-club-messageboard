@@ -53,7 +53,7 @@ impl BodyReader {
                 *remaining -= buf.len() as u64;
                 Ok(Some(buf))
             }
-            BodyKind::Chunked => loop {
+            BodyKind::Chunked => {
                 if self.chunk_left == 0 {
                     let mut line = String::new();
                     self.inner.read_line(&mut line).await?;
@@ -78,7 +78,7 @@ impl BodyReader {
                     let mut crlf = [0u8; 2];
                     self.inner.read_exact(&mut crlf).await?;
                 }
-                return Ok(Some(buf));
+                Ok(Some(buf))
             },
             BodyKind::CloseDelimited => {
                 let mut buf = vec![0u8; 64 * 1024];

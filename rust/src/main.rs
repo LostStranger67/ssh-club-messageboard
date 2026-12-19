@@ -559,7 +559,7 @@ async fn post_graffiti(State(s): State<AppState>, headers: axum::http::HeaderMap
             return bad("Invalid char").into_response();
         }
         let ci = p.get("color").and_then(Value::as_i64).unwrap_or(0);
-        if !(ci <= 7 || ci == 8 || (800..=877).contains(&ci)) { return bad("Invalid color index").into_response(); }
+        if !((0..=7).contains(&ci) || ci == 8 || (800..=877).contains(&ci)) { return bad("Invalid color index").into_response(); }
         unique.insert(format!("{x},{y}"), json!({"x": x, "y": y, "char": ch, "color": ci}));
     }
     let rows: Vec<Value> = unique.into_values().collect();
