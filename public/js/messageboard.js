@@ -490,13 +490,19 @@ document.addEventListener("DOMContentLoaded", () => {
             });
 
             if (res.ok) {
+                const result = await res.json();
+                // Remove from cache
+                localStorage.setItem('myPosts', JSON.stringify(savedPosts.filter(p => p.id !== postId)));
+                if (result.archived) {
+                    // Head post deleted: the whole thread was banished to
+                    // the necroweb, so this page no longer exists.
+                    window.location.href = '/';
+                    return;
+                }
                 alert('✅ Post deleted successfully. You will see changes after reloading the page.');
                 // Optional visual feedback:
                 const el = document.getElementById(`message-${postId}`);
                 if (el) el.style.opacity = '0.5';
-
-                // Remove from cache
-                localStorage.setItem('myPosts', JSON.stringify(savedPosts.filter(p => p.id !== postId)));
             } else {
                 const err = await res.json();
                 alert(`Failed to delete post: ${err.error || 'Unknown error'}`);

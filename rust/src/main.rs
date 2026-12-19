@@ -423,19 +423,24 @@ fn insert_reply(db: &mut Connection, thread_id: i64, p: &Prepared) -> rusqlite::
     tx.commit()?;
     Ok(Some(mid))
 }
-fn delete_message_db(db: &mut Connection, id: i64, hash: &str) -> rusqlite::Result<Option<(Option<String>, Option<String>)>> {
+/// Returns (mediaUrl, thumbnailUrl, wasHeadPost, threadId) for quarantine, or None.
+fn delete_message_db(db: &mut Connection, id: i64, hash: &str) -> rusqlite::Result<Option<(Option<String>, Option<String>, bool, i64)>> {
     let tx = db.transaction()?;
     let found = tx.query_row("SELECT isHeadPost, threadId, mediaUrl, thumbnailUrl FROM messages WHERE id = ?1 AND hash = ?2",
         params![id, hash], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))).optional()?;
     let Some((head, thread_id, media, thumb)) = found else { return Ok(None); };
     if head != 0 {
+        // Deleting a thread's head post banishes the whole thread to the
+        // necroweb: scrub the head post and archive the thread (replies
+        // stay, reachable via /api/archived-threads and /thread/{id}).
         tx.execute("UPDATE messages SET text='[DELETED]', signature='[DELETED]', hash='', mediaUrl='', thumbnailUrl='' WHERE id = ?1", [id])?;
+        tx.execute("UPDATE threads SET isArchived = 1 WHERE id = ?1", [thread_id])?;
     } else {
         tx.execute("DELETE FROM messages WHERE id = ?1", [id])?;
         tx.execute("UPDATE threads SET messageCount = messageCount - 1 WHERE id = ?1", [thread_id])?;
     }
     tx.commit()?;
-    Ok(Some((media, thumb)))
+    Ok(Some((media, thumb, head != 0, thread_id)))
 }
 
 async fn create_thread(State(s): State<AppState>, headers: axum::http::HeaderMap,
@@ -492,6 +497,12 @@ async fn delete_message(State(s): State<AppState>, headers: axum::http::HeaderMa
     };
     quarantine(&s, &row.0).await;
     quarantine(&s, &row.1).await;
+    if row.2 {
+        // Head post deleted: tell open front pages to drop the card now
+        // instead of waiting for a reload.
+        let _ = s.events.send(SseEvent::ThreadArchived(json!({"threadId": row.3})));
+        return Json(json!({"success": true, "archived": true})).into_response();
+    }
     Json(json!({"success": true})).into_response()
 }
 
