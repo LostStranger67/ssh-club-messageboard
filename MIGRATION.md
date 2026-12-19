@@ -21,7 +21,7 @@ compiled on the remote; both binaries were built here and shipped with
 | SSH | **no `oracle-proxy` alias** in `~/.ssh/config` (see "Local mode" below) |
 | Current traffic | everything except `/stream` + `/status-json.xsl` proxies to `10.8.0.2:3000` (`/git/` → `10.8.0.2/git/`, `/meet/` → `10.8.0.2:4000`, `anime-club.tr` → `10.8.0.2:3100`, `chat.*` → `10.8.0.8:3000`) |
 
-### Home (this machine, `home-machine`, `10.8.0.2`)
+### Home (this machine, `10.8.0.2`)
 
 | | |
 |---|---|
