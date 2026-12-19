@@ -141,22 +141,18 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function startStream() {
         intendedPlay = true;
-        // Fresh connection to the live edge each attempt
-        audioEl.pause();
-        audioEl.removeAttribute('src');
-        audioEl.load();
+        // Just point the element at a fresh live-edge URL. Do NOT
+        // pause()/load() first: Chrome rejects play() with AbortError
+        // when load() races a pending play, and our own pause/error
+        // listeners would self-trigger retries. Setting src replaces
+        // any previous source on its own.
         audioEl.volume = sliderToVolume(parseInt(volumeSlider.value, 10));
         audioEl.src = streamUrl + '?_=' + Date.now();
         audioEl.load();
         showVisualizer();
-        // play() synchronously from the click/retry stack so autoplay
-        // policies accept it; retries run in timers but the initial
-        // click call is the one that matters for the gesture.
         audioEl.play().then(() => {
             retryCount = 0;
             clearRetryTimers();
-            connectAnalyser();
-            if (analyser) drawVisualizer();
         }).catch((err) => {
             console.warn('Stream play() failed:', err.name, err.message);
             scheduleRetry();
@@ -167,12 +163,12 @@ document.addEventListener('DOMContentLoaded', () => {
         intendedPlay = false;
         clearRetryTimers();
         audioEl.pause();
-        audioEl.removeAttribute('src');
-        audioEl.load();
         showPlayButton();
     }
 
-    // A hiccup surfaces as error, stalled, waiting, or an unexpected pause.
+    // A hiccup surfaces as error, stalled, or a long waiting period.
+    // (No 'pause' trigger: pause fires legitimately during source
+    // resets and would self-trigger retries.)
     audioEl.addEventListener('error', () => { if (intendedPlay) scheduleRetry(); else showPlayButton(); });
     audioEl.addEventListener('stalled', () => { if (intendedPlay) scheduleRetry(); });
     audioEl.addEventListener('waiting', () => {
@@ -183,8 +179,11 @@ document.addEventListener('DOMContentLoaded', () => {
             if (intendedPlay && audioEl.paused) scheduleRetry();
         }, 5000);
     });
-    audioEl.addEventListener('pause', () => {
-        if (intendedPlay && !audioEl.ended) scheduleRetry();
+    // Visualizer hooks in only once the element is actually playing.
+    audioEl.addEventListener('playing', () => {
+        if (!intendedPlay) return;
+        connectAnalyser();
+        if (analyser) drawVisualizer();
     });
 
     playPauseBtn.addEventListener('click', () => {
