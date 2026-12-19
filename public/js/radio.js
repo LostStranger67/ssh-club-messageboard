@@ -30,6 +30,16 @@ document.addEventListener('DOMContentLoaded', () => {
     let analyser = null;
     let source = null;
     let animFrame = null;
+    // Playback intent + retry state for the live stream. Live streams
+    // hiccup (network blip, proxy timeout); a single play() attempt
+    // that rejects used to leave the player dead, so reconnect with
+    // exponential backoff until it sticks or attempts run out.
+    let intendedPlay = false;
+    let retryCount = 0;
+    let retryTimer = null;
+    let watchdogTimer = null;
+    const MAX_RETRIES = 6;
+    const MAX_BACKOFF_MS = 10000;
 
     function sliderToVolume(sliderVal) {
         return Math.pow(sliderVal / 100, 2);
@@ -46,7 +56,6 @@ document.addEventListener('DOMContentLoaded', () => {
     // fire, so PLAY appeared to do nothing. A plain audio element
     // starts on play() as soon as data is buffered.
     audioEl.volume = sliderToVolume(parseInt(volumeSlider.value, 10));
-    audioEl.addEventListener('error', showPlayButton);
 
     function setupAudioContext() {
         if (audioCtx) return;
@@ -56,12 +65,16 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function connectAnalyser() {
-        // createMediaElementSource may only be called once per element;
-        // the element is never replaced, so connect it a single time.
-        if (analyser && !source) {
-            source = audioCtx.createMediaElementSource(audioEl);
-            source.connect(analyser);
-            analyser.connect(audioCtx.destination);
+        // Visualizer only: never let it break playback. createMediaElementSource
+        // may only be called once per element; the element is never replaced.
+        try {
+            if (analyser && !source) {
+                source = audioCtx.createMediaElementSource(audioEl);
+                source.connect(analyser);
+                analyser.connect(audioCtx.destination);
+            }
+        } catch (err) {
+            console.warn('Visualizer unavailable:', err);
         }
     }
 
@@ -103,31 +116,91 @@ document.addEventListener('DOMContentLoaded', () => {
         if (animFrame) cancelAnimationFrame(animFrame);
     }
 
+    function clearRetryTimers() {
+        if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+        if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; }
+    }
+
+    function giveUp() {
+        intendedPlay = false;
+        clearRetryTimers();
+        showPlayButton();
+    }
+
+    function scheduleRetry() {
+        if (!intendedPlay || retryTimer) return;
+        if (retryCount >= MAX_RETRIES) { giveUp(); return; }
+        const delay = Math.min(1000 * Math.pow(2, retryCount), MAX_BACKOFF_MS);
+        retryCount++;
+        console.warn(`Stream hiccup — reconnecting in ${delay}ms (attempt ${retryCount}/${MAX_RETRIES})`);
+        retryTimer = setTimeout(() => {
+            retryTimer = null;
+            if (intendedPlay) startStream();
+        }, delay);
+    }
+
+    function startStream() {
+        intendedPlay = true;
+        // Fresh connection to the live edge each attempt
+        audioEl.pause();
+        audioEl.removeAttribute('src');
+        audioEl.load();
+        audioEl.volume = sliderToVolume(parseInt(volumeSlider.value, 10));
+        audioEl.src = streamUrl + '?_=' + Date.now();
+        audioEl.load();
+        showVisualizer();
+        // play() synchronously from the click/retry stack so autoplay
+        // policies accept it; retries run in timers but the initial
+        // click call is the one that matters for the gesture.
+        audioEl.play().then(() => {
+            retryCount = 0;
+            clearRetryTimers();
+            connectAnalyser();
+            if (analyser) drawVisualizer();
+        }).catch((err) => {
+            console.warn('Stream play() failed:', err.name, err.message);
+            scheduleRetry();
+        });
+    }
+
     function stopStream() {
+        intendedPlay = false;
+        clearRetryTimers();
         audioEl.pause();
         audioEl.removeAttribute('src');
         audioEl.load();
         showPlayButton();
     }
 
+    // A hiccup surfaces as error, stalled, waiting, or an unexpected pause.
+    audioEl.addEventListener('error', () => { if (intendedPlay) scheduleRetry(); else showPlayButton(); });
+    audioEl.addEventListener('stalled', () => { if (intendedPlay) scheduleRetry(); });
+    audioEl.addEventListener('waiting', () => {
+        // Only retry if we are still stuck after a grace period.
+        if (!intendedPlay || watchdogTimer) return;
+        watchdogTimer = setTimeout(() => {
+            watchdogTimer = null;
+            if (intendedPlay && audioEl.paused) scheduleRetry();
+        }, 5000);
+    });
+    audioEl.addEventListener('pause', () => {
+        if (intendedPlay && !audioEl.ended) scheduleRetry();
+    });
+
     playPauseBtn.addEventListener('click', () => {
         // Toggle: stop if playing, otherwise start fresh at the live edge
         if (!audioEl.paused && !audioEl.ended) { stopStream(); return; }
-
-        setupAudioContext();
-        if (audioCtx.state === 'suspended') audioCtx.resume();
-
-        audioEl.volume = sliderToVolume(parseInt(volumeSlider.value, 10));
-        audioEl.src = streamUrl + '?_=' + Date.now();
-        audioEl.load();
-        audioEl.play().then(() => {
-            connectAnalyser();
-            drawVisualizer();
-        }).catch((err) => {
-            console.error('Stream playback failed:', err);
-            showPlayButton();
-        });
-        showVisualizer();
+        retryCount = 0;
+        clearRetryTimers();
+        try {
+            setupAudioContext();
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+        } catch (err) {
+            // AudioContext is only for the visualizer; play without it.
+            console.warn('AudioContext unavailable, playing without visualizer:', err);
+            analyser = null;
+        }
+        startStream();
     });
 
     function parseFilename(filename) {
