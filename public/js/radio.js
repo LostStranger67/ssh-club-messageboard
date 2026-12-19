@@ -151,28 +151,13 @@ document.addEventListener('DOMContentLoaded', () => {
         }, delay);
     }
 
-    // Prime the buffer before the click (hover/focus): Chrome buffers
-    // ~3s of a live stream before play() actually starts, while Firefox
-    // starts immediately. Pre-setting src lets the buffer fill so the
-    // click's play() begins instantly. No play() here, so autoplay
-    // policies are unaffected.
-    function primeStream() {
-        if (audioEl.getAttribute('src')) return;
-        audioEl.preload = 'auto';
-        audioEl.src = streamUrl + '?_=' + Date.now();
-    }
-    playPauseBtn.addEventListener('mouseenter', primeStream);
-    playPauseBtn.addEventListener('focus', primeStream);
-
     function startStream() {
         intendedPlay = true;
         const attemptId = ++startAttemptId;
         clearRetryTimers();
 
         audioEl.volume = sliderToVolume(parseInt(volumeSlider.value, 10));
-        if (!audioEl.getAttribute('src')) {
-            audioEl.src = streamUrl + '?_=' + Date.now();
-        }
+        audioEl.src = streamUrl + '?_=' + Date.now();
         // No manual audioEl.load() here; setting src already triggers loading.
 
         const playPromise = audioEl.play();
