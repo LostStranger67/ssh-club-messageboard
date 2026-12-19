@@ -421,16 +421,19 @@ document.addEventListener("DOMContentLoaded", () => {
 
         eventSource.addEventListener('newMessage', (event) => {
             const data = JSON.parse(event.data);
+            // Server sends {threadId, message}; tolerate a flat message too.
+            const message = data.message || data;
+            const threadId = data.threadId ?? message.threadId;
 
             // IMPORTANT: Only render the message if it belongs to the current thread.
-            if (data.threadId === currentThreadId) {
+            if (threadId === currentThreadId) {
                 // Check if the message is already on the page to prevent duplicates
-                if (!document.getElementById(`message-${data.message.id}`)) {
-                    renderMessage(data.message);
+                if (!document.getElementById(`message-${message.id}`)) {
+                    renderMessage(message);
 
                     // 2. Find which posts this new message replied to.
                     const replyRegex = />>(\d+)/g;
-                    const repliedToIds = [...data.message.text.matchAll(replyRegex)].map(match => parseInt(match[1], 10));
+                    const repliedToIds = [...message.text.matchAll(replyRegex)].map(match => parseInt(match[1], 10));
 
                     // 3. Call our new function to update the DOM for each replied-to post. ✅
                     repliedToIds.forEach(id => {

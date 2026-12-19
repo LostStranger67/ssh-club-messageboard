@@ -266,9 +266,17 @@ struct MessageRow {
     #[serde(rename = "isHeadPost")] is_head_post: bool,
 }
 
+/// Empty/whitespace signatures (posted before the Anonymous fallback
+/// was applied, or via clients that send an empty field) display as
+/// "Anonymous" — same as the old Node backend's `signature || 'Anonymous'`.
+fn display_signature(s: &str) -> &str {
+    if s.trim().is_empty() { "Anonymous" } else { s }
+}
+
 fn map_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
+    let signature: String = r.get(3)?;
     Ok(MessageRow {
-        id: r.get(0)?, thread_id: r.get(1)?, text: r.get(2)?, signature: r.get(3)?,
+        id: r.get(0)?, thread_id: r.get(1)?, text: r.get(2)?, signature: display_signature(&signature).into(),
         hash: r.get(4)?, media_url: r.get(5)?, thumbnail_url: r.get(6)?,
         timestamp: r.get(7)?, is_head_post: r.get::<_, i64>(8)? != 0,
     })
@@ -350,7 +358,7 @@ async fn prepare_message(state: &AppState, mut multipart: Multipart) -> Result<P
 
     Ok(Prepared {
         text: text.trim_end().to_string(),
-        signature: signature.unwrap_or_else(|| "Anonymous".into()),
+        signature: signature.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Anonymous".into()),
         timestamp: now_iso(),
         hash: secret.filter(|s| !s.is_empty()).map(|s| tripcode(&state.cfg.salt, &s)),
         media_url, thumbnail_url,
@@ -377,7 +385,8 @@ async fn list_threads(State(s): State<AppState>) -> Response {
         thread_id: r.get(0)?, message_count: r.get(1)?, last_bump: r.get(2)?,
         text: r.get(3)?, signature: r.get(4)?, hash: r.get(5)?, media_url: r.get(6)?,
         thumbnail_url: r.get(7)?, timestamp: r.get(8)? })).unwrap()
-        .collect::<Result<Vec<_>, _>>();
+        .collect::<Result<Vec<_>, _>>()
+        .map(|mut v| { for t in &mut v { if t.signature.trim().is_empty() { t.signature = "Anonymous".into(); } } v });
     match rows { Ok(v) => Json(v).into_response(), Err(e) => internal(e).into_response() }
 }
 
@@ -442,8 +451,11 @@ async fn create_thread(State(s): State<AppState>, headers: axum::http::HeaderMap
     };
     check_archive(&s);
     let msg = full_message(ids.0, ids.0, &p, true);
-    let _ = s.events.send(SseEvent::NewMessage(msg.clone()));
-    let _ = s.events.send(SseEvent::NewThread(msg));
+    // Wire format kept identical to the Node backend: {threadId, message}.
+    // The frontends destructure exactly this shape.
+    let payload = json!({"threadId": ids.0, "message": msg});
+    let _ = s.events.send(SseEvent::NewMessage(payload.clone()));
+    let _ = s.events.send(SseEvent::NewThread(payload));
     (StatusCode::CREATED, Json(json!({"status": "Thread created", "threadId": ids.0}))).into_response()
 }
 
@@ -461,7 +473,7 @@ async fn reply_thread(State(s): State<AppState>, headers: axum::http::HeaderMap,
         Err(e) => return internal(e).into_response(),
     };
     let msg = full_message(mid, thread_id, &p, false);
-    let _ = s.events.send(SseEvent::NewMessage(msg.clone()));
+    let _ = s.events.send(SseEvent::NewMessage(json!({"threadId": thread_id, "message": msg.clone()})));
     (StatusCode::CREATED, Json(json!({"status": "Post Successful!", "message": msg}))).into_response()
 }
 
@@ -687,7 +699,7 @@ async fn archived(State(s): State<AppState>, Query(q): Query<HashMap<String, Str
          WHERE t.isArchived = 1 AND m.isHeadPost = 1 ORDER BY t.lastBump DESC LIMIT ?1 OFFSET ?2").unwrap();
     let rows = stmt.query_map(params![20, (page - 1) * 20], |r| Ok(json!({
         "threadId": r.get::<_, i64>(0)?, "messageCount": r.get::<_, i64>(1)?, "lastBump": r.get::<_, String>(2)?,
-        "text": r.get::<_, String>(3)?, "signature": r.get::<_, String>(4)?, "hash": r.get::<_, Option<String>>(5)?,
+        "text": r.get::<_, String>(3)?, "signature": display_signature(&r.get::<_, String>(4)?).to_string(), "hash": r.get::<_, Option<String>>(5)?,
         "mediaUrl": r.get::<_, Option<String>>(6)?, "thumbnailUrl": r.get::<_, Option<String>>(7)?
     }))).unwrap().collect::<Result<Vec<_>, _>>();
     match rows {

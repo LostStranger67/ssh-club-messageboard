@@ -210,7 +210,9 @@ document.addEventListener("DOMContentLoaded", () => {
         // for the same head post also arrived)
         eventSource.addEventListener('newThread', (event) => {
             const data = JSON.parse(event.data);
-            const { threadId, message } = data;
+            // Server sends {threadId, message}; tolerate a flat message too.
+            const message = data.message || data;
+            const threadId = data.threadId ?? message.threadId;
             if (document.getElementById(`thread-${threadId}`)) return;
 
             const newThread = {
@@ -235,7 +237,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
         eventSource.addEventListener('newMessage', (event) => {
             const data = JSON.parse(event.data);
-            const { threadId, message } = data;
+            // Server sends {threadId, message}; tolerate a flat message too.
+            const message = data.message || data;
+            const threadId = data.threadId ?? message.threadId;
 
             if (message.isHeadPost) return; // handled by 'newThread' above
 
