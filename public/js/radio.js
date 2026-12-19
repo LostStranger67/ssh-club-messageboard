@@ -61,6 +61,11 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    function resizeCanvas() {
+        canvas.width = playVisualizerArea.clientWidth;
+        canvas.height = playVisualizerArea.clientHeight;
+    }
+
     function drawVisualizer() {
         if (!analyser || !intendedPlay) { animFrame = null; return; }
         resizeCanvas();
