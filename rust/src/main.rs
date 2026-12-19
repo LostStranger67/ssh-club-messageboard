@@ -18,7 +18,6 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
-use futures_util::stream::StreamExt;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -39,7 +38,7 @@ struct AppState {
     events: broadcast::Sender<SseEvent>,
     sse_counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
     /// scope -> ip -> (window_start_epoch, count)
-    rate: Arc<Mutex<HashMap<(String, IpAddr), (u64, u64)>>>,
+    rate: Arc<Mutex<HashMap<(String, IpAddr), RateEntry>>>,
     pending_pixels: Arc<Mutex<HashMap<String, Value>>>,
 }
 
@@ -67,6 +66,8 @@ impl SseEvent {
 // ---------------------------------------------------------------------------
 // Small helpers (no extra crates)
 // ---------------------------------------------------------------------------
+
+type RateEntry = (u64, u64); // (window_start_epoch, count)
 
 fn now_epoch_ms() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
 fn now_epoch() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
@@ -110,6 +111,10 @@ fn internal<E: std::fmt::Display>(e: E) -> (StatusCode, Json<Value>) {
 fn rate_ok(state: &AppState, scope: &str, ip: IpAddr, limit: u32, window: Duration) -> bool {
     let now = now_epoch();
     let mut map = state.rate.lock().unwrap();
+    // Opportunistic sweep so stale (scope, ip) entries cannot grow forever.
+    if map.len() > 10_000 {
+        map.retain(|_, (start, _)| now.saturating_sub(*start) < 900);
+    }
     let key = (scope.to_string(), ip);
     let entry = map.entry(key).or_insert((now, 0));
     if now.saturating_sub(entry.0) >= window.as_secs() {
@@ -119,18 +124,33 @@ fn rate_ok(state: &AppState, scope: &str, ip: IpAddr, limit: u32, window: Durati
     entry.1 <= limit as u64
 }
 
+fn is_trusted_proxy(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local()
+                || v4.octets()[0] == 100 && (16..=31).contains(&v4.octets()[1]) // CGNAT 100.64/10
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00, // ULA fc00::/7
+    }
+}
+
 fn client_ip(headers: &axum::http::HeaderMap, conn: &ConnectInfo<SocketAddr>) -> IpAddr {
     // Trust X-Forwarded-For only from private/loopback peers (the reverse
     // proxy / WireGuard), mirroring the old `trust proxy: uniquelocal`.
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next().and_then(|s| s.trim().parse::<IpAddr>().ok()) {
-            let trusted = Some(conn.0.ip()).is_some_and(|peer| {
-                peer.is_loopback() || matches!(peer, IpAddr::V4(v4) if v4.is_private())
-            });
-            if trusted { return first; }
+    // Walk right-to-left: the leftmost entry is attacker-controlled.
+    if is_trusted_proxy(conn.0.ip()) {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            let mut leftmost: Option<IpAddr> = None;
+            for part in xff.rsplit(',') {
+                if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                    leftmost = Some(ip); // last parsed (walking right-to-left) is the leftmost
+                    if !is_trusted_proxy(ip) { return ip; }
+                }
+            }
+            if let Some(ip) = leftmost { return ip; }
         }
     }
-    Some(conn.0.ip()).unwrap_or(IpAddr::from([127, 0, 0, 1]))
+    conn.0.ip()
 }
 
 /// Sniff the real type from magic bytes (replaces the `file-type` crate).
@@ -144,10 +164,24 @@ fn sniff_type(head: &[u8]) -> Option<(&'static str, &'static str)> {
     if starts(b"OggS") { return Some(("audio/ogg", "ogg")); }
     if starts(b"fLaC") { return Some(("audio/flac", "flac")); }
     if starts(b"\x1A\x45\xDF\xA3") { return Some(("video/webm", "webm")); }
-    if head.len() >= 8 && &head[4..8] == b"ftyp" { return Some(("video/mp4", "mp4")); }
-    // MP3: ID3 tag or MPEG frame sync.
-    if starts(b"ID3") || (head.len() >= 2 && head[0] == 0xFF && head[1] & 0xE0 == 0xE0) {
+    if head.len() >= 12 && &head[4..8] == b"ftyp" {
+        // Check the major brand so HEIC/AVIF/MOV are not mislabeled .mp4.
+        if matches!(&head[8..12], b"isom" | b"iso2" | b"mp41" | b"mp42" | b"avc1" | b"M4V " | b"dash") {
+            return Some(("video/mp4", "mp4"));
+        }
+    }
+    // MP3: ID3 tag, or a real MPEG-1 Layer III frame sync (not just any 0xFF).
+    if starts(b"ID3") {
         return Some(("audio/mpeg", "mp3"));
+    }
+    if head.len() >= 3 && head[0] == 0xFF && head[1] & 0xE0 == 0xE0 {
+        let version = (head[1] >> 3) & 0x3; // 3 = MPEG1 (1 is reserved)
+        let layer = (head[1] >> 1) & 0x3;   // 1 = Layer III
+        let bitrate_idx = (head[2] >> 4) & 0xF;
+        let rate_idx = (head[2] >> 2) & 0x3;
+        if version == 3 && layer == 1 && (1..=14).contains(&bitrate_idx) && rate_idx != 3 {
+            return Some(("audio/mpeg", "mp3"));
+        }
     }
     None
 }
@@ -164,17 +198,23 @@ fn sanitize_stem(name: &str) -> String {
 /// Spawn ffmpeg (argv array, never a shell) to make a 200px JPEG thumb.
 /// Returns the thumb path on success, None on any failure (upload proceeds
 /// without a thumbnail, as before).
+static THUMB_SEM: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(2));
+
 async fn make_thumb(cfg: &Config, input: &Path, thumb: &Path, video: bool) -> Option<PathBuf> {
+    let _permit = THUMB_SEM.acquire().await.ok()?;
     async fn run(cfg: &Config, input: &Path, thumb: &Path, at: Option<&str>) -> bool {
         let mut args: Vec<String> = vec!["-y".into(), "-i".into(), input.to_string_lossy().into_owned()];
         if let Some(t) = at { args.extend(["-ss".into(), t.into()]); }
         args.extend([
             "-vf".into(), "scale='if(gt(iw,ih),200,-2)':'if(gt(iw,ih),-2,200)'".into(), "-frames:v".into(), "1".into(), "-q:v".into(), "4".into(),
             thumb.to_string_lossy().into_owned()]);
-        tokio::process::Command::new(&cfg.ffmpeg_path).args(&args)
+        let status = tokio::time::timeout(Duration::from_secs(30), tokio::process::Command::new(&cfg.ffmpeg_path).args(&args)
+            .kill_on_drop(true)
             .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-            .status().await.map(|s| s.success()).unwrap_or(false)
-            && std::fs::metadata(thumb).map(|m| m.len() > 0).unwrap_or(false)
+            .status()).await;
+        status.is_ok_and(|s| s.is_ok_and(|st| st.success()))
+            && tokio::fs::metadata(thumb).await.map(|m| m.len() > 0).unwrap_or(false)
     }
     if video {
         // 1s first (avoids black fade-ins), then 0s, as before.
@@ -191,10 +231,19 @@ async fn quarantine(state: &AppState, url_path: &Option<String>) {
     let name = Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or("");
     if name.is_empty() { return; }
     let from = state.cfg.upload_dir.join(name);
-    if let Err(e) = tokio::fs::rename(&from, state.cfg.quarantine_dir.join(name)).await {
-        if e.kind() != io::ErrorKind::NotFound { eprintln!("Could not quarantine {name}: {e}"); }
+    match tokio::fs::rename(&from, state.cfg.quarantine_dir.join(name)).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Already evicted to the secondary: fetch it into quarantine
+            // before deleting the secondary copy, so the forensic copy
+            // survives. Only drop the secondary copy if we saved it (or
+            // it was already gone).
+            if state.cfg.secondary.is_some() && state.storage.fetch_to_quarantine(name).await {
+                state.storage.delete_from_secondary(name).await;
+            }
+        }
+        Err(e) => eprintln!("Could not quarantine {name}: {e}"),
     }
-    state.storage.delete_from_secondary(name).await;
 }
 
 fn push_in_background(state: &AppState, key: String) {
@@ -214,7 +263,7 @@ fn push_in_background(state: &AppState, key: String) {
 fn init_db(conn: &Connection) {
     let _ = conn.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; \
-         PRAGMA foreign_keys=ON; PRAGMA cache_size=-2000; PRAGMA temp_store=MEMORY;");
+         PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2000; PRAGMA temp_store=MEMORY;");
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS threads (
             id INTEGER PRIMARY KEY AUTOINCREMENT, createdAt TEXT NOT NULL,
@@ -232,9 +281,11 @@ fn init_db(conn: &Connection) {
             x INTEGER, y INTEGER, char TEXT, brightness REAL DEFAULT 1.0,
             color INTEGER DEFAULT 0, timestamp INTEGER, PRIMARY KEY (x, y));")
         .expect("schema bootstrap failed");
-    let has_color: bool = conn.prepare("PRAGMA table_info(graffiti)").unwrap()
-        .query_map([], |r| r.get::<_, String>(1))
-        .unwrap().filter_map(Result::ok).any(|n| n == "color");
+    let has_color: bool = match conn.prepare("PRAGMA table_info(graffiti)") {
+        Ok(mut stmt) => stmt.query_map([], |r| r.get::<_, String>(1))
+            .ok().into_iter().flatten().filter_map(Result::ok).any(|n| n == "color"),
+        Err(_) => false,
+    };
     if !has_color {
         conn.execute("ALTER TABLE graffiti ADD COLUMN color INTEGER DEFAULT 0", []).unwrap();
     }
@@ -286,6 +337,12 @@ fn map_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
 // Upload preparation (shared by thread creation and replies)
 // ---------------------------------------------------------------------------
 
+/// Lock the DB, recovering a poisoned mutex instead of panicking (with
+/// `panic = "abort"` a poisoned lock must never take the process down).
+fn db_lock(db: &Arc<Mutex<Connection>>) -> std::sync::MutexGuard<'_, Connection> {
+    db.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct Prepared {
     text: String, signature: String, timestamp: String,
     hash: Option<String>, media_url: Option<String>, thumbnail_url: Option<String>,
@@ -293,11 +350,23 @@ struct Prepared {
 
 enum PrepError { Bad(String) }
 
+/// Removes the staged upload on drop unless disarmed (after promotion),
+/// so every early-error return cleans up instead of leaking files.
+struct StagedGuard(Option<PathBuf>);
+impl Drop for StagedGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() { let _ = std::fs::remove_file(p); }
+    }
+}
+
+static UPLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 async fn prepare_message(state: &AppState, mut multipart: Multipart) -> Result<Prepared, PrepError> {
     let mut text = String::new();
     let mut signature: Option<String> = None;
     let mut secret: Option<String> = None;
     let mut staged: Option<(PathBuf, String)> = None; // (path, original filename)
+    let mut staged_guard = StagedGuard(None);
 
     while let Some(field) = match multipart.next_field().await {
         Ok(f) => f, Err(e) => return Err(PrepError::Bad(e.to_string())),
@@ -308,15 +377,19 @@ async fn prepare_message(state: &AppState, mut multipart: Multipart) -> Result<P
             "signature" => signature = Some(field.text().await.map_err(|e| PrepError::Bad(e.to_string()))?),
             "secret" => secret = Some(field.text().await.map_err(|e| PrepError::Bad(e.to_string()))?),
             "media" => {
+                // A second media field replaces the first: drop its file.
+                if let Some((old, _)) = staged.take() { let _ = tokio::fs::remove_file(&old).await; staged_guard.0 = None; }
                 let filename = field.file_name().unwrap_or("file").to_string();
-                let path = state.cfg.staging_dir.join(format!("upload-{}-{}", now_epoch_ms(), sanitize_stem(&filename)));
+                let seq = UPLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let path = state.cfg.staging_dir.join(format!("upload-{}-{seq}-{}", now_epoch_ms(), sanitize_stem(&filename)));
+                staged_guard.0 = Some(path.clone());
                 let mut file = tokio::fs::File::create(&path).await.map_err(|e| PrepError::Bad(e.to_string()))?;
                 let mut size: u64 = 0;
                 while let Some(chunk) = match field.chunk().await {
                     Ok(c) => c, Err(e) => return Err(PrepError::Bad(e.to_string())),
                 } {
                     size += chunk.len() as u64;
-                    if size > 20 * 1024 * 1024 { let _ = tokio::fs::remove_file(&path).await; return Err(PrepError::Bad("File too large (max 20MB)".into())); }
+                    if size > 20 * 1024 * 1024 { return Err(PrepError::Bad("File too large (max 20MB)".into())); }
                     tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await.map_err(|e| PrepError::Bad(e.to_string()))?;
                 }
                 staged = Some((path, filename));
@@ -340,10 +413,12 @@ async fn prepare_message(state: &AppState, mut multipart: Multipart) -> Result<P
             let _ = tokio::fs::remove_file(&staged_path).await;
             return Err(PrepError::Bad("Invalid file type.".into()));
         };
-        let base = format!("{}-{}", sanitize_stem(&orig_name), now_epoch_ms());
+        let seq = UPLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = format!("{}-{}-{seq}", sanitize_stem(&orig_name), now_epoch_ms());
         let final_name = format!("{base}.{ext}");
         let dest = state.cfg.upload_dir.join(&final_name);
         tokio::fs::rename(&staged_path, &dest).await.map_err(|e| PrepError::Bad(e.to_string()))?;
+        staged_guard.0 = None; // promoted: no longer the guard's file
         push_in_background(state, final_name.clone());
         if mime.starts_with("image/") || mime.starts_with("video/") {
             let thumb_name = format!("{base}_thumb.jpg");
@@ -376,24 +451,33 @@ fn full_message(id: i64, thread_id: i64, p: &Prepared, head: bool) -> Value {
 // ---------------------------------------------------------------------------
 
 async fn list_threads(State(s): State<AppState>) -> Response {
-    let db = s.db.lock().unwrap();
-    let mut stmt = db.prepare(
+    let db = db_lock(&s.db);
+    let mut stmt = match db.prepare(
         "SELECT t.id, t.messageCount, t.lastBump, m.text, m.signature, m.hash, m.mediaUrl, m.thumbnailUrl, m.timestamp
          FROM threads t JOIN messages m ON t.id = m.threadId
-         WHERE t.isArchived = 0 AND m.isHeadPost = 1 ORDER BY t.lastBump DESC").unwrap();
-    let rows = stmt.query_map([], |r| Ok(ThreadSummary {
+         WHERE t.isArchived = 0 AND m.isHeadPost = 1 ORDER BY t.lastBump DESC") {
+        Ok(s) => s, Err(e) => return internal(e).into_response(),
+    };
+    let rows = match stmt.query_map([], |r| Ok(ThreadSummary {
         thread_id: r.get(0)?, message_count: r.get(1)?, last_bump: r.get(2)?,
         text: r.get(3)?, signature: r.get(4)?, hash: r.get(5)?, media_url: r.get(6)?,
-        thumbnail_url: r.get(7)?, timestamp: r.get(8)? })).unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .map(|mut v| { for t in &mut v { if t.signature.trim().is_empty() { t.signature = "Anonymous".into(); } } v });
+        thumbnail_url: r.get(7)?, timestamp: r.get(8)? })) {
+        Ok(rows) => rows.collect::<Result<Vec<_>, _>>()
+            .map(|mut v| { for t in &mut v { if t.signature.trim().is_empty() { t.signature = "Anonymous".into(); } } v }),
+        Err(e) => return internal(e).into_response(),
+    };
     match rows { Ok(v) => Json(v).into_response(), Err(e) => internal(e).into_response() }
 }
 
 async fn get_thread(State(s): State<AppState>, AxumPath(thread_id): AxumPath<i64>) -> Response {
-    let db = s.db.lock().unwrap();
-    let mut stmt = db.prepare("SELECT * FROM messages WHERE threadId = ? ORDER BY timestamp ASC").unwrap();
-    let rows = stmt.query_map([thread_id], map_message).unwrap().collect::<Result<Vec<_>, _>>();
+    let db = db_lock(&s.db);
+    let mut stmt = match db.prepare("SELECT * FROM messages WHERE threadId = ? ORDER BY timestamp ASC") {
+        Ok(s) => s, Err(e) => return internal(e).into_response(),
+    };
+    let rows = match stmt.query_map([thread_id], map_message) {
+        Ok(rows) => rows.collect::<Result<Vec<_>, _>>(),
+        Err(e) => return internal(e).into_response(),
+    };
     match rows {
         Ok(v) if !v.is_empty() => Json(v).into_response(),
         Ok(_) => err_resp(StatusCode::NOT_FOUND, "Thread not found").into_response(),
@@ -423,8 +507,11 @@ fn insert_reply(db: &mut Connection, thread_id: i64, p: &Prepared) -> rusqlite::
     tx.commit()?;
     Ok(Some(mid))
 }
-/// Returns (mediaUrl, thumbnailUrl, wasHeadPost, threadId) for quarantine, or None.
-fn delete_message_db(db: &mut Connection, id: i64, hash: &str) -> rusqlite::Result<Option<(Option<String>, Option<String>, bool, i64)>> {
+/// (mediaUrl, thumbnailUrl, wasHeadPost, threadId) for quarantine.
+type QuarantineRow = (Option<String>, Option<String>, bool, i64);
+
+/// Returns the quarantine row, or None.
+fn delete_message_db(db: &mut Connection, id: i64, hash: &str) -> rusqlite::Result<Option<QuarantineRow>> {
     let tx = db.transaction()?;
     let found = tx.query_row("SELECT isHeadPost, threadId, mediaUrl, thumbnailUrl FROM messages WHERE id = ?1 AND hash = ?2",
         params![id, hash], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))).optional()?;
@@ -444,38 +531,70 @@ fn delete_message_db(db: &mut Connection, id: i64, hash: &str) -> rusqlite::Resu
 }
 
 async fn create_thread(State(s): State<AppState>, headers: axum::http::HeaderMap,
-                       conn: ConnectInfo<SocketAddr>, mut mp: Multipart) -> Response {
+                       conn: ConnectInfo<SocketAddr>, mp: Multipart) -> Response {
     if !rate_ok(&s, "thread", client_ip(&headers, &conn), 10, Duration::from_secs(900)) {
         return err_resp(StatusCode::TOO_MANY_REQUESTS, "Too many requests").into_response();
     }
     let p = match prepare_message(&s, mp).await {
         Ok(p) => p, Err(PrepError::Bad(m)) => return bad(m).into_response(),
     };
-    let ids = match insert_thread(&mut s.db.lock().unwrap(), &p) {
-        Ok(ids) => ids, Err(e) => return internal(e).into_response(),
+    // Scope the DB call so the mutex guard drops before any await below.
+    let insert_result = {
+        let mut guard = db_lock(&s.db);
+        insert_thread(&mut guard, &p)
+    };
+    let (thread_id, message_id) = match insert_result {
+        Ok(ids) => ids, Err(e) => {
+            // Upload already promoted: remove it so a failed insert does
+            // not leave an orphan file behind.
+            if let Some(u) = &p.media_url { quarantine(&s, &Some(u.clone())).await; }
+            if let Some(u) = &p.thumbnail_url { quarantine(&s, &Some(u.clone())).await; }
+            return internal(e).into_response();
+        },
     };
     check_archive(&s);
-    let msg = full_message(ids.0, ids.0, &p, true);
+    let msg = full_message(message_id, thread_id, &p, true);
     // Wire format kept identical to the Node backend: {threadId, message}.
     // The frontends destructure exactly this shape.
-    let payload = json!({"threadId": ids.0, "message": msg});
+    let payload = json!({"threadId": thread_id, "message": msg});
     let _ = s.events.send(SseEvent::NewMessage(payload.clone()));
     let _ = s.events.send(SseEvent::NewThread(payload));
-    (StatusCode::CREATED, Json(json!({"status": "Thread created", "threadId": ids.0}))).into_response()
+    (StatusCode::CREATED, Json(json!({"status": "Thread created", "threadId": thread_id}))).into_response()
 }
 
 async fn reply_thread(State(s): State<AppState>, headers: axum::http::HeaderMap,
-                      conn: ConnectInfo<SocketAddr>, AxumPath(thread_id): AxumPath<i64>, mut mp: Multipart) -> Response {
+                      conn: ConnectInfo<SocketAddr>, AxumPath(thread_id): AxumPath<i64>, mp: Multipart) -> Response {
     if !rate_ok(&s, "reply", client_ip(&headers, &conn), 30, Duration::from_secs(900)) {
         return err_resp(StatusCode::TOO_MANY_REQUESTS, "Too many requests").into_response();
+    }
+    // Existence first: don't upload media for a thread that doesn't exist.
+    {
+        let db = db_lock(&s.db);
+        let exists = db.query_row("SELECT 1 FROM threads WHERE id = ?1", [thread_id], |r| r.get::<_, i64>(0))
+            .optional().unwrap_or(None).is_some();
+        if !exists { return err_resp(StatusCode::NOT_FOUND, "Thread not found.").into_response(); }
     }
     let p = match prepare_message(&s, mp).await {
         Ok(p) => p, Err(PrepError::Bad(m)) => return bad(m).into_response(),
     };
-    let mid = match insert_reply(&mut s.db.lock().unwrap(), thread_id, &p) {
+    // Scope the DB call so the mutex guard drops before any await below
+    // (a guard live across an await makes the handler future !Send).
+    let mid_result = {
+        let mut guard = db_lock(&s.db);
+        insert_reply(&mut guard, thread_id, &p)
+    };
+    let mid = match mid_result {
         Ok(Some(mid)) => mid,
-        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found.").into_response(),
-        Err(e) => return internal(e).into_response(),
+        Ok(None) => {
+            if let Some(u) = &p.media_url { quarantine(&s, &Some(u.clone())).await; }
+            if let Some(u) = &p.thumbnail_url { quarantine(&s, &Some(u.clone())).await; }
+            return err_resp(StatusCode::NOT_FOUND, "Thread not found.").into_response();
+        }
+        Err(e) => {
+            if let Some(u) = &p.media_url { quarantine(&s, &Some(u.clone())).await; }
+            if let Some(u) = &p.thumbnail_url { quarantine(&s, &Some(u.clone())).await; }
+            return internal(e).into_response();
+        }
     };
     let msg = full_message(mid, thread_id, &p, false);
     let _ = s.events.send(SseEvent::NewMessage(json!({"threadId": thread_id, "message": msg.clone()})));
@@ -490,7 +609,7 @@ async fn delete_message(State(s): State<AppState>, headers: axum::http::HeaderMa
     let secret = body.get("secret").and_then(Value::as_str).unwrap_or("").trim();
     if secret.is_empty() { return bad("No signature code provided").into_response(); }
     let hash = tripcode(&s.cfg.salt, secret);
-    let row = match delete_message_db(&mut s.db.lock().unwrap(), id, &hash) {
+    let row = match delete_message_db(&mut db_lock(&s.db), id, &hash) {
         Ok(Some(row)) => row,
         Ok(None) => return err_resp(StatusCode::FORBIDDEN, "Invalid signature code or message not found").into_response(),
         Err(e) => return internal(e).into_response(),
@@ -507,7 +626,7 @@ async fn delete_message(State(s): State<AppState>, headers: axum::http::HeaderMa
 }
 
 fn check_archive(s: &AppState) {
-    let db = s.db.lock().unwrap();
+    let db = db_lock(&s.db);
     let count: i64 = db.query_row("SELECT COUNT(*) FROM threads WHERE isArchived = 0", [], |r| r.get(0)).unwrap_or(0);
     if count > s.cfg.thread_limit {
         if let Ok(Some(id)) = db.query_row("SELECT id FROM threads WHERE isArchived = 0 ORDER BY lastBump ASC LIMIT 1", [], |r| r.get::<_, i64>(0)).optional() {
@@ -529,10 +648,14 @@ async fn graffiti_config(State(s): State<AppState>) -> Response {
 }
 
 async fn get_graffiti(State(s): State<AppState>) -> Response {
-    let db = s.db.lock().unwrap();
-    let mut stmt = db.prepare("SELECT x, y, char, brightness, color FROM graffiti").unwrap();
-    let rows = stmt.query_map([], |r| Ok(json!([r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, f64>(3)?, r.get::<_, i64>(4)?])))
-        .unwrap().collect::<Result<Vec<_>, _>>();
+    let db = db_lock(&s.db);
+    let mut stmt = match db.prepare("SELECT x, y, char, brightness, color FROM graffiti") {
+        Ok(s) => s, Err(e) => return internal(e).into_response(),
+    };
+    let rows = match stmt.query_map([], |r| Ok(json!([r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, f64>(3)?, r.get::<_, i64>(4)?]))) {
+        Ok(rows) => rows.collect::<Result<Vec<_>, _>>(),
+        Err(e) => return internal(e).into_response(),
+    };
     match rows { Ok(v) => Json(v).into_response(), Err(e) => internal(e).into_response() }
 }
 
@@ -549,7 +672,7 @@ async fn post_graffiti(State(s): State<AppState>, headers: axum::http::HeaderMap
     if pixels.len() > s.cfg.max_pixels() { return err_resp(StatusCode::PAYLOAD_TOO_LARGE, format!("Too many pixels in one request (max {})", s.cfg.max_pixels())).into_response(); }
     let mut unique: HashMap<String, Value> = HashMap::new();
     for p in pixels {
-        let x = p.get("x").and_then(Value::as_i64).and_then(|v| i64::try_from(v).ok());
+        let x = p.get("x").and_then(Value::as_i64);
         let y = p.get("y").and_then(Value::as_i64);
         let (Some(x), Some(y)) = (x, y) else { return bad("Pixel out of bounds").into_response() };
         if !(0..s.cfg.wall_width).contains(&x) || !(0..s.cfg.wall_height).contains(&y) { return bad("Pixel out of bounds").into_response(); }
@@ -560,23 +683,32 @@ async fn post_graffiti(State(s): State<AppState>, headers: axum::http::HeaderMap
         }
         let ci = p.get("color").and_then(Value::as_i64).unwrap_or(0);
         if !((0..=7).contains(&ci) || ci == 8 || (800..=877).contains(&ci)) { return bad("Invalid color index").into_response(); }
-        unique.insert(format!("{x},{y}"), json!({"x": x, "y": y, "char": ch, "color": ci}));
+        unique.insert(format!("{x},{y}"), json!({"x": x, "y": y, "char": ch, "color": ci, "brightness": 1.0}));
     }
     let rows: Vec<Value> = unique.into_values().collect();
     let ts = now_epoch_ms();
-    {
-        let mut db = s.db.lock().unwrap();
-        let tx = match db.transaction() { Ok(t) => t, Err(e) => return internal(e).into_response() };
-        // One upsert per row inside a single transaction — same atomicity as
-        // the old chunked multi-row statements, without dynamic-arity params.
-        for row in &rows {
-            if let Err(e) = tx.execute("INSERT INTO graffiti (x, y, char, brightness, color, timestamp) VALUES (?1,?2,?3,1.0,?4,?5) \
-                ON CONFLICT(x, y) DO UPDATE SET char=excluded.char, brightness=1.0, color=excluded.color, timestamp=excluded.timestamp",
-                params![row["x"].as_i64().unwrap_or(0), row["y"].as_i64().unwrap_or(0), row["char"].as_str().unwrap_or(""), row["color"].as_i64().unwrap_or(0), ts]) {
-                return internal(e).into_response();
+    // Run the transaction off the Tokio worker threads: a max-size paste
+    // is tens of thousands of upserts and must not stall SSE serving.
+    let db = s.db.clone();
+    let rows_for_db = rows.clone();
+    let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
+        let mut db = db_lock(&db);
+        let tx = db.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO graffiti (x, y, char, brightness, color, timestamp) VALUES (?1,?2,?3,1.0,?4,?5) \
+                 ON CONFLICT(x, y) DO UPDATE SET char=excluded.char, brightness=1.0, color=excluded.color, timestamp=excluded.timestamp")?;
+            for row in &rows_for_db {
+                stmt.execute(params![row["x"].as_i64().unwrap_or(0), row["y"].as_i64().unwrap_or(0), row["char"].as_str().unwrap_or(""), row["color"].as_i64().unwrap_or(0), ts])?;
             }
         }
-        if let Err(e) = tx.commit() { return internal(e).into_response(); }
+        tx.commit()?;
+        Ok(())
+    }).await;
+    match result {
+        Ok(Ok(())) => {},
+        Ok(Err(e)) => return internal(e).into_response(),
+        Err(e) => return internal(e).into_response(),
     }
     // Queue for aggregated fanout (merged per cell, flushed every 500 ms).
     {
@@ -606,7 +738,6 @@ async fn updates(State(s): State<AppState>, headers: axum::http::HeaderMap,
         rx: broadcast::Receiver<SseEvent>,
         ip: IpAddr,
         counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
-        last_ping: std::time::Instant,
     }
     impl Drop for SseState {
         fn drop(&mut self) {
@@ -619,16 +750,18 @@ async fn updates(State(s): State<AppState>, headers: axum::http::HeaderMap,
         }
     }
     let stream = futures_util::stream::unfold(
-        SseState { rx, ip, counts, last_ping: std::time::Instant::now() },
+        SseState { rx, ip, counts },
         |mut st| async move {
             let frame = tokio::select! {
                 msg = st.rx.recv() => match msg {
                     Ok(ev) => Some(format!("event: {}\ndata: {}\n\n", ev.name(), serde_json::to_string(&ev.payload()).unwrap_or_default())),
-                    Err(_) => None, // channel closed: end the stream
+                    // Fell behind: keep the stream alive (clients can
+                    // re-sync on next event); only end on channel close.
+                    Err(broadcast::error::RecvError::Lagged(_)) => Some(": lagged\n\n".to_string()),
+                    Err(broadcast::error::RecvError::Closed) => None,
                 },
                 _ = tokio::time::sleep(Duration::from_secs(30)) => Some(": ping\n\n".to_string()),
             };
-            st.last_ping = std::time::Instant::now();
             frame.map(|f| (Ok::<_, io::Error>(Bytes::from(f)), st))
         });
     Response::builder()
@@ -686,7 +819,7 @@ async fn fallback(State(s): State<AppState>, uri: Uri) -> Response {
 }
 
 async fn thread_page(State(s): State<AppState>, AxumPath(id): AxumPath<i64>) -> Response {
-    let exists = s.db.lock().unwrap().query_row("SELECT 1 FROM threads WHERE id = ?1", [id], |r| r.get::<_, i64>(0)).optional().unwrap().is_some();
+    let exists = db_lock(&s.db).query_row("SELECT 1 FROM threads WHERE id = ?1", [id], |r| r.get::<_, i64>(0)).optional().unwrap_or(None).is_some();
     if exists { serve_page(&s, "messageboard.html").await } else { err_resp(StatusCode::NOT_FOUND, "Thread not found.").into_response() }
 }
 
@@ -702,17 +835,22 @@ async fn wall_page(State(s): State<AppState>) -> Response {
 
 async fn archived(State(s): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Response {
     let page: i64 = q.get("page").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
-    let db = s.db.lock().unwrap();
+    let db = db_lock(&s.db);
     let total: i64 = db.query_row("SELECT COUNT(*) FROM threads WHERE isArchived = 1", [], |r| r.get(0)).unwrap_or(0);
-    let mut stmt = db.prepare(
+    let mut stmt = match db.prepare(
         "SELECT t.id, t.messageCount, t.lastBump, m.text, m.signature, m.hash, m.mediaUrl, m.thumbnailUrl
          FROM threads t JOIN messages m ON t.id = m.threadId
-         WHERE t.isArchived = 1 AND m.isHeadPost = 1 ORDER BY t.lastBump DESC LIMIT ?1 OFFSET ?2").unwrap();
-    let rows = stmt.query_map(params![20, (page - 1) * 20], |r| Ok(json!({
+         WHERE t.isArchived = 1 AND m.isHeadPost = 1 ORDER BY t.lastBump DESC LIMIT ?1 OFFSET ?2") {
+        Ok(s) => s, Err(e) => return internal(e).into_response(),
+    };
+    let rows = match stmt.query_map(params![20, (page - 1) * 20], |r| Ok(json!({
         "threadId": r.get::<_, i64>(0)?, "messageCount": r.get::<_, i64>(1)?, "lastBump": r.get::<_, String>(2)?,
         "text": r.get::<_, String>(3)?, "signature": display_signature(&r.get::<_, String>(4)?).to_string(), "hash": r.get::<_, Option<String>>(5)?,
         "mediaUrl": r.get::<_, Option<String>>(6)?, "thumbnailUrl": r.get::<_, Option<String>>(7)?
-    }))).unwrap().collect::<Result<Vec<_>, _>>();
+    }))) {
+        Ok(rows) => rows.collect::<Result<Vec<_>, _>>(),
+        Err(e) => return internal(e).into_response(),
+    };
     match rows {
         Ok(threads) => Json(json!({"threads": threads, "page": page, "totalPages": (total + 19) / 20, "total": total})).into_response(),
         Err(e) => internal(e).into_response(),
@@ -728,8 +866,19 @@ async fn serve_upload(State(s): State<AppState>, AxumPath(key): AxumPath<String>
 /// Forward /radio/api/* to the local radio backend (raw HTTP, streamed
 /// response; request bodies buffered up to 32 MiB — radio uploads cap at 20).
 async fn radio_proxy(State(s): State<AppState>, headers: axum::http::HeaderMap,
-                     conn: ConnectInfo<SocketAddr>, AxumPath(rest): AxumPath<String>,
+                     conn: ConnectInfo<SocketAddr>, uri: Uri,
                      method: Method, body: Body) -> Response {
+    // Use the raw (still percent-encoded) path_and_query: AxumPath would
+    // decode %0d%0a into request-line-breaking bytes and drop the query
+    // string entirely.
+    let raw = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+    let (raw_path, raw_query) = match raw.split_once('?') { Some((p, q)) => (p, Some(q)), None => (raw, None) };
+    let suffix = raw_path.strip_prefix("/radio/api").unwrap_or("");
+    let target = if suffix.is_empty() { "/api".to_string() } else { format!("/api{suffix}") };
+    let target = match raw_query { Some(q) => format!("{target}?{q}"), None => target };
+    if target.bytes().any(|b| b <= 0x1F || b == 0x7F) || target.contains(' ') || target.contains('#') {
+        return bad("Invalid request target").into_response();
+    }
     let bytes = match axum::body::to_bytes(body, 32 * 1024 * 1024).await {
         Ok(b) => b, Err(_) => return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "Request too large").into_response(),
     };
@@ -737,7 +886,7 @@ async fn radio_proxy(State(s): State<AppState>, headers: axum::http::HeaderMap,
     for k in ["authorization", "content-type"] {
         if let Some(v) = headers.get(k).and_then(|v| v.to_str().ok()) { hdrs.push((k.into(), v.into())); }
     }
-    match http::request(s.cfg.radio_addr, method.as_str(), &format!("/api/{rest}"), &hdrs, &bytes, Some(Duration::from_secs(120))).await {
+    match http::request(&s.cfg.radio_addr, method.as_str(), &target, &hdrs, &bytes, Some(Duration::from_secs(120))).await {
         Ok(resp) => {
             let mut builder = Response::builder().status(resp.status);
             for (k, v) in &resp.headers {
@@ -756,7 +905,7 @@ async fn stream_proxy(State(s): State<AppState>) -> Response {
     let Some((addr, path)) = http::parse_http_url(&s.cfg.icecast_url) else {
         return err_resp(StatusCode::BAD_GATEWAY, "Stream unavailable").into_response();
     };
-    match http::request(addr, "GET", &path, &[], &[], Some(Duration::from_secs(10))).await {
+    match http::request(&addr, "GET", &path, &[], &[], Some(Duration::from_secs(10))).await {
         Ok(resp) if resp.status < 400 => {
             let mut builder = Response::builder().status(resp.status);
             for (k, v) in &resp.headers {
@@ -810,18 +959,24 @@ fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() {
+fn main() {
+    // Single-threaded startup first (Config::from_env loads .env via
+    // std::env::set_var, which is UB once other threads are running),
+    // then build the Tokio runtime and block_on the async body.
     let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    // Allow running the binary from anywhere: `MESSAGEBOARD_ROOT` wins,
-    // else the directory containing the executable's parent `rust/` crate
-    // is *not* used — the repo root is the working directory, as with Node.
     let root = std::env::var("MESSAGEBOARD_ROOT").map(PathBuf::from).unwrap_or(root);
     let cfg = Config::from_env(&root);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2).enable_all()
+        .build().expect("tokio runtime");
+    runtime.block_on(async move { run(cfg).await });
+}
+
+async fn run(cfg: Config) {
     for d in [&cfg.upload_dir, &cfg.staging_dir, &cfg.quarantine_dir] {
         std::fs::create_dir_all(d).unwrap_or_else(|e| panic!("cannot create {d:?}: {e}"));
     }
-    let mut conn = Connection::open(&cfg.db_path).unwrap_or_else(|e| panic!("cannot open db: {e}"));
+    let conn = Connection::open(&cfg.db_path).unwrap_or_else(|e| panic!("cannot open db: {e}"));
     init_db(&conn);
     let (tx, _rx) = broadcast::channel::<SseEvent>(1024);
     let state = AppState {
@@ -851,7 +1006,7 @@ async fn main() {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(48 * 3600)).await;
-                let db = s.db.lock().unwrap();
+                let db = db_lock(&s.db);
                 let _ = db.execute("UPDATE graffiti SET brightness = brightness * 0.7", []);
                 let _ = db.execute("DELETE FROM graffiti WHERE brightness < 0.1", []);
                 let _ = s.events.send(SseEvent::GraffitiDecay(json!({"factor": 0.7, "threshold": 0.1})));
@@ -891,4 +1046,46 @@ async fn main() {
     }
     axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>())
         .await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn(ip: &str) -> ConnectInfo<SocketAddr> {
+        ConnectInfo(ip.parse::<SocketAddr>().unwrap())
+    }
+
+    #[test]
+    fn client_ip_rightmost_untrusted_wins() {
+        // Leftmost is attacker-controlled; the rightmost untrusted hop is
+        // the real client.
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-forwarded-for", "1.2.3.4, 5.6.7.8".parse::<HeaderValue>().unwrap());
+        assert_eq!(client_ip(&h, &conn("127.0.0.1:1234")), "5.6.7.8".parse::<IpAddr>().unwrap());
+        // Untrusted peer: XFF ignored entirely.
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-forwarded-for", "1.2.3.4".parse::<HeaderValue>().unwrap());
+        assert_eq!(client_ip(&h, &conn("8.8.8.8:1234")), "8.8.8.8".parse::<IpAddr>().unwrap());
+        // All-private chain falls back to the leftmost entry.
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-forwarded-for", "10.0.0.1, 192.168.1.1".parse::<HeaderValue>().unwrap());
+        assert_eq!(client_ip(&h, &conn("127.0.0.1:1234")), "10.0.0.1".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn sniff_type_cases() {
+        assert_eq!(sniff_type(b"\xff\xd8\xff\x00"), Some(("image/jpeg", "jpg")));
+        // MP4 brand check: isom is MP4, heic is not.
+        let mut mp4 = vec![0, 0, 0, 0x18];
+        mp4.extend_from_slice(b"ftypisom");
+        assert_eq!(sniff_type(&mp4), Some(("video/mp4", "mp4")));
+        let mut heic = vec![0, 0, 0, 0x18];
+        heic.extend_from_slice(b"ftypheic");
+        assert_eq!(sniff_type(&heic), None);
+        // MPEG-1 Layer III header (FF FB 90 00) is mp3; random FF E0 is not.
+        assert_eq!(sniff_type(&[0xFF, 0xFB, 0x90, 0x00]), Some(("audio/mpeg", "mp3")));
+        assert_eq!(sniff_type(&[0xFF, 0xE0, 0x00, 0x10]), None);
+        assert_eq!(sniff_type(b"ID3\x04\x00\x00"), Some(("audio/mpeg", "mp3")));
+    }
 }

@@ -74,7 +74,7 @@ pub fn env_bytes(name: &str, fallback: u64) -> u64 {
 #[derive(Clone, Debug)]
 pub struct SecondaryConfig {
     pub base_url: String,        // e.g. http://10.8.0.1:9000/uploads
-    pub addr: SocketAddr,        // host:port parsed from base_url
+    pub authority: String,       // host[:port] parsed from base_url (DNS-resolved at request time)
     pub prefix: String,          // path prefix, e.g. "/uploads" or ""
     pub auth_header: Option<String>,
     pub auth_value: Option<String>,
@@ -90,14 +90,10 @@ impl SecondaryConfig {
         };
         // Keep prefix as given ("" or "/uploads"); trailing slash trimmed.
         let prefix = prefix.trim_end_matches('/').to_string();
-        let addr: SocketAddr = if authority.contains(':') {
-            authority.parse().ok()?
-        } else {
-            format!("{authority}:80").parse().ok()?
-        };
+        if authority.is_empty() { return None; }
         Some(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
-            addr,
+            authority: authority.to_string(),
             prefix,
             auth_header: env("STORAGE_SECONDARY_AUTH_HEADER"),
             auth_value: env("STORAGE_SECONDARY_AUTH_VALUE")
@@ -132,7 +128,7 @@ pub struct Config {
     pub wall_width: i64,
     pub wall_height: i64,
     pub ffmpeg_path: String,
-    pub radio_addr: SocketAddr,
+    pub radio_addr: String, // authority host[:port] for the radio backend
     pub icecast_url: String,
     pub secondary: Option<SecondaryConfig>,
     /// Primary-cache cap (default 5 GiB): oldest files beyond this are
@@ -145,6 +141,9 @@ pub struct Config {
     /// Never evict a file modified within this many seconds (don't fight
     /// in-flight uploads / hot files).
     pub cache_min_age_secs: u64,
+    /// Only used when no secondary is configured: allow enforce_cap to
+    /// delete the only copy of uploads once over the cap (opt-in).
+    pub evict_without_secondary: bool,
 }
 
 impl Config {
@@ -155,9 +154,7 @@ impl Config {
         let bind_addr: SocketAddr = env("BIND_ADDR")
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(|| format!("127.0.0.1:{}", env_int("PORT", 3000, 1, 65535)).parse().unwrap());
-        let radio_addr: SocketAddr = env("RADIO_ADDR")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| "127.0.0.1:3456".parse().unwrap());
+        let radio_addr = env("RADIO_ADDR").unwrap_or_else(|| "127.0.0.1:3456".into());
         let secondary = env("STORAGE_SECONDARY_URL").and_then(|u| SecondaryConfig::parse(&u));
         if let Some(url) = &env("STORAGE_SECONDARY_URL") {
             if secondary.is_none() {
@@ -183,6 +180,7 @@ impl Config {
             cache_write_through: env_bool("STORAGE_CACHE_WRITE_THROUGH", true),
             push_on_upload: env_bool("STORAGE_PUSH_ON_UPLOAD", true),
             cache_min_age_secs: env_int("STORAGE_CACHE_MIN_AGE_SECS", 60, 0, 86_400) as u64,
+            evict_without_secondary: env_bool("STORAGE_EVICT_WITHOUT_SECONDARY", false),
         }
     }
 

@@ -23,8 +23,10 @@ Env:
     SECONDARY_READONLY    1 to disable PUT/DELETE
 """
 
+import hmac
 import os
 import sys
+import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -34,6 +36,7 @@ ROOT = Path(os.environ.get("SECONDARY_ROOT", "./secondary-storage")).resolve()
 PREFIX = os.environ.get("SECONDARY_PREFIX", "/uploads").rstrip("/")
 TOKEN = os.environ.get("SECONDARY_TOKEN", "")
 READONLY = os.environ.get("SECONDARY_READONLY", "0") == "1"
+MAX_BYTES = int(os.environ.get("SECONDARY_MAX_BYTES", str(25 * 1024 * 1024)))
 
 MIME = {
     ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
@@ -46,25 +49,38 @@ MIME = {
 def safe_key(raw: str) -> str | None:
     """Single-segment keys only — same trust boundary as TieredStore."""
     key = unquote(raw)
-    if not key or key in (".", "..") or "/" in key or "\\" in key:
+    if not key or key.startswith(".") or key in (".", "..") or "/" in key or "\\" in key:
         return None
-    if not all(c.isalnum() or c in "-_." for c in key):
+    if not all(c.isascii() and (c.isalnum() or c in "-_.") for c in key):
         return None
     return key
 
 
 def parse_range(value: str, size: int) -> tuple[int, int] | None:
-    if not value.startswith("bytes=") or "," in value:
+    if size <= 0 or not value.startswith("bytes=") or "," in value:
         return None
-    start, _, end = value[6:].partition("-")
+    start, sep, end = value[6:].partition("-")
+    if not sep or (not start and not end):
+        return None
     try:
-        first = int(start) if start else 0
-        last = size - 1 if not end else min(int(end), size - 1)
+        if not start:  # suffix range: last N bytes
+            suffix = int(end)
+            if suffix <= 0:
+                return None
+            return (max(0, size - suffix), size - 1)
+        first = int(start)
+        if first < 0 or first >= size:
+            return None
+        if end:
+            last = int(end)
+            if last < first:
+                return None
+            last = min(last, size - 1)
+        else:
+            last = size - 1
+        return (first, last)
     except ValueError:
         return None
-    if first > last or first >= size:
-        return None
-    return first, last
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -88,7 +104,7 @@ class Handler(BaseHTTPRequestHandler):
     def _authed(self) -> bool:
         if not TOKEN:
             return True
-        if self.headers.get("Authorization") == f"Bearer {TOKEN}":
+        if hmac.compare_digest(self.headers.get("Authorization") or "", f"Bearer {TOKEN}"):
             return True
         self.send_error(401, "Unauthorized")
         return False
@@ -148,15 +164,27 @@ class Handler(BaseHTTPRequestHandler):
         key = self._key()
         if key is None:
             return
+        if "Content-Length" not in self.headers:
+            self.send_error(400, "Missing Content-Length")
+            return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
+            length = int(self.headers["Content-Length"])
         except ValueError:
             self.send_error(400, "Bad Content-Length")
             return
+        if length < 0:
+            self.send_error(400, "Negative Content-Length")
+            return
+        if length > MAX_BYTES:
+            self.send_error(413, "Payload too large")
+            return
         ROOT.mkdir(parents=True, exist_ok=True)
-        tmp = ROOT / f".put-{key}"
+        # Unique temp per request so concurrent PUTs of the same key
+        # cannot clobber each other.
+        fd, tmp_name = tempfile.mkstemp(dir=ROOT, prefix=f".put-{key}-")
+        tmp = Path(tmp_name)
         try:
-            with open(tmp, "wb") as fh:
+            with os.fdopen(fd, "wb") as fh:
                 remaining = length
                 while remaining > 0:
                     chunk = self.rfile.read(min(65536, remaining))

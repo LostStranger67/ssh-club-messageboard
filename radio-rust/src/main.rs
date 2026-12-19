@@ -46,7 +46,6 @@ fn load_dotenv(path: &Path) {
 #[derive(Clone, Debug)]
 struct Config {
     bind_addr: SocketAddr,
-    root: PathBuf,
     db_path: PathBuf,
     upload_dir: PathBuf,
     normalized_dir: PathBuf,
@@ -76,7 +75,6 @@ impl Config {
         let port: u16 = env("PORT").and_then(|v| v.parse().ok()).unwrap_or(3456);
         let db_path = PathBuf::from(env("CATALOG_PATH").unwrap_or_else(|| root.join("catalog.db").to_string_lossy().into_owned()));
         Config {
-            root: root.clone(),
             bind_addr: env("BIND_ADDR").and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| format!("127.0.0.1:{port}").parse().unwrap()),
             db_path,
@@ -87,8 +85,8 @@ impl Config {
             oracle_vpn_ip,
             telnet_port: env("ORACLE_TELNET_PORT").and_then(|v| v.parse().ok()).unwrap_or(1234),
             ssh_host: env("SSH_HOST").unwrap_or_else(|| "oracle-proxy".into()),
-            music_path: env("ORACLE_MUSIC_PATH").unwrap_or_else(|| "/home/ubuntu/radio/music/".into()),
-            jingles_path: env("ORACLE_JINGLES_PATH").unwrap_or_else(|| "/home/ubuntu/radio/jingles/".into()),
+            music_path: ensure_trailing_slash(env("ORACLE_MUSIC_PATH").unwrap_or_else(|| "/home/ubuntu/radio/music/".into())),
+            jingles_path: ensure_trailing_slash(env("ORACLE_JINGLES_PATH").unwrap_or_else(|| "/home/ubuntu/radio/jingles/".into())),
             // Radio now runs next to Icecast, so the local status endpoint
             // replaces the old public HTTPS fetch (and needs no TLS stack).
             now_playing_url: env("NOW_PLAYING_URL").unwrap_or_else(|| "http://127.0.0.1:8000/status-json.xsl".into()),
@@ -96,6 +94,11 @@ impl Config {
             ffprobe: env("FFPROBE_PATH").unwrap_or_else(|| "ffprobe".into()),
         }
     }
+}
+
+fn ensure_trailing_slash(mut p: String) -> String {
+    if !p.ends_with('/') { p.push('/'); }
+    p
 }
 
 const TOKEN_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -131,9 +134,15 @@ struct AppState {
     cfg: Config,
     db: Arc<Mutex<Connection>>,
     tokens: Arc<Mutex<HashMap<String, i64>>>, // token -> expiry epoch ms
-    rate: Arc<Mutex<HashMap<(String, IpAddr), (u64, u64)>>>,
+    rate: Arc<Mutex<HashMap<(String, IpAddr), RateEntry>>>,
     np_cache: Arc<Mutex<Option<(Instant, Value)>>>,
 }
+
+fn db_lock(db: &Arc<Mutex<Connection>>) -> std::sync::MutexGuard<'_, Connection> {
+    db.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+type RateEntry = (u64, u64); // (window_start_epoch, count)
 
 fn now_ms() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
 fn now_secs() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
@@ -163,6 +172,7 @@ fn client_ip(headers: &axum::http::HeaderMap, conn: &ConnectInfo<SocketAddr>) ->
 fn rate_ok(state: &AppState, scope: &str, ip: IpAddr, limit: u32, window: Duration) -> bool {
     let now = now_secs();
     let mut map = state.rate.lock().unwrap();
+    if map.len() > 10_000 { map.retain(|_, (start, _)| now.saturating_sub(*start) < 900); }
     let entry = map.entry((scope.to_string(), ip)).or_insert((now, 0));
     if now.saturating_sub(entry.0) >= window.as_secs() { *entry = (now, 0); }
     entry.1 += 1;
@@ -179,19 +189,15 @@ fn safe_equal(a: &str, b: &str) -> bool {
         return false;
     }
     let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) { diff |= x ^ y; }
-    diff == 0
+    for (x, y) in a.iter().zip(b) { diff |= std::hint::black_box(x) ^ std::hint::black_box(y); }
+    std::hint::black_box(diff) == 0
 }
 
-fn random_hex(bytes: usize) -> String {
+fn random_hex(bytes: usize) -> std::io::Result<String> {
     let mut buf = vec![0u8; bytes];
-    if std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf)).is_ok() {
-        buf.iter().map(|b| format!("{b:02x}")).collect()
-    } else {
-        // Fallback: time + pid entropy (still unguessable enough for a token).
-        let seed = now_ms().wrapping_mul(2654435761) ^ (std::process::id() as i64 * 97);
-        (0..bytes).map(|i| format!("{:02x}", ((seed >> ((i % 8) * 8)) & 0xff) as u8)).collect()
-    }
+    let mut f = std::fs::File::open("/dev/urandom")?;
+    std::io::Read::read_exact(&mut f, &mut buf)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn require_admin(state: &AppState, headers: &axum::http::HeaderMap) -> bool {
@@ -209,12 +215,21 @@ fn require_admin(state: &AppState, headers: &axum::http::HeaderMap) -> bool {
 // Subprocess helpers — NO shell, ever (argv arrays only).
 // ---------------------------------------------------------------------------
 
+static SUBPROCESS_SEM: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(2));
+
 /// Run a binary with an explicit argv array; returns stdout on exit 0.
-async fn run(cfg: &Config, program: &str, args: &[String]) -> Result<String, String> {
+/// Bounded by `timeout_secs` (kill_on_drop) so corrupt media or a hung
+/// scp/ssh cannot wedge a handler forever.
+async fn run(cfg: &Config, program: &str, args: &[String], timeout_secs: u64) -> Result<String, String> {
     let _ = cfg;
-    let out = tokio::process::Command::new(program).args(args)
+    let _permit = SUBPROCESS_SEM.acquire().await.map_err(|e| e.to_string())?;
+    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), tokio::process::Command::new(program).args(args)
+        .kill_on_drop(true)
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
-        .output().await.map_err(|e| format!("{program} failed to start: {e}"))?;
+        .output())
+        .await.map_err(|_| format!("{program} timed out after {timeout_secs}s"))?
+        .map_err(|e| format!("{program} failed to start: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -238,7 +253,7 @@ async fn scp_to(cfg: &Config, local: &Path, remote_dir: &str, remote_name: &str)
             .map(|_| ()).map_err(|e| e.to_string());
     }
     run(cfg, "scp", &["-o".into(), "StrictHostKeyChecking=no".into(),
-        local.to_string_lossy().into_owned(), format!("{}:{}{}", cfg.ssh_host, remote_dir, remote_name)]).await.map(|_| ())
+        local.to_string_lossy().into_owned(), format!("{}:{}{}", cfg.ssh_host, remote_dir, remote_name)], 120).await.map(|_| ())
 }
 
 async fn queue_song_on_oracle(cfg: &Config, song_path: &str) -> Result<String, String> {
@@ -263,7 +278,7 @@ async fn queue_song_on_oracle(cfg: &Config, song_path: &str) -> Result<String, S
 
 async fn validate_audio(cfg: &Config, path: &Path) -> Result<f64, String> {
     let stdout = run(cfg, &cfg.ffprobe, &["-v".into(), "quiet".into(), "-print_format".into(), "json".into(),
-        "-show_format".into(), "-show_streams".into(), path.to_string_lossy().into_owned()]).await
+        "-show_format".into(), "-show_streams".into(), path.to_string_lossy().into_owned()], 30).await
         .map_err(|e| format!("File is not valid audio: {e}"))?;
     let meta: Value = serde_json::from_str(&stdout).map_err(|e| format!("Failed to parse audio metadata: {e}"))?;
     let has_audio = meta.get("streams").and_then(Value::as_array)
@@ -282,10 +297,11 @@ async fn validate_audio(cfg: &Config, path: &Path) -> Result<f64, String> {
 /// passed as separate argv elements (values with spaces stay intact).
 async fn normalize(cfg: &Config, input: &Path, output: &Path, metadata: &[(&str, &str)]) -> Result<(), String> {
     let mut args = vec!["-y".into(), "-i".into(), input.to_string_lossy().into_owned(),
+        "-map_metadata".into(), "-1".into(),
         "-b:a".into(), "128k".into(), "-ar".into(), "44100".into(), "-ac".into(), "2".into(), "-f".into(), "mp3".into()];
     for (k, v) in metadata { args.extend(["-metadata".into(), format!("{k}={v}")]); }
     args.extend(["-threads".into(), "1".into(), output.to_string_lossy().into_owned()]);
-    run(cfg, &cfg.ffmpeg, &args).await.map(|_| ())
+    run(cfg, &cfg.ffmpeg, &args, 120).await.map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -294,7 +310,7 @@ async fn normalize(cfg: &Config, input: &Path, output: &Path, metadata: &[(&str,
 
 fn init_db(conn: &Connection) {
     let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; \
-        PRAGMA foreign_keys=ON; PRAGMA cache_size=-2000; PRAGMA temp_store=MEMORY;");
+        PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA cache_size=-2000; PRAGMA temp_store=MEMORY;");
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS songs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -329,8 +345,8 @@ fn init_db(conn: &Connection) {
 async fn stage_upload(state: &AppState, mut field: axum::extract::multipart::Field<'_>)
     -> Result<(PathBuf, String), (StatusCode, Json<Value>)> {
     let filename = field.file_name().unwrap_or("file").to_string();
-    let path = state.cfg.upload_dir.join(format!("field-{}-{}", now_ms(), &random_hex(4)));
-    let mut file = tokio::fs::File::create(&path).await.map_err(|e| internal(e))?;
+    let path = state.cfg.upload_dir.join(format!("field-{}-{}", now_ms(), random_hex(4).unwrap_or_else(|_| "0000".into())));
+    let mut file = tokio::fs::File::create(&path).await.map_err(internal)?;
     let mut size: u64 = 0;
     while let Some(chunk) = match field.chunk().await {
         Ok(c) => c, Err(e) => { let _ = tokio::fs::remove_file(&path).await; return Err(bad(e.to_string())); }
@@ -340,7 +356,7 @@ async fn stage_upload(state: &AppState, mut field: axum::extract::multipart::Fie
             let _ = tokio::fs::remove_file(&path).await;
             return Err(err_resp(StatusCode::PAYLOAD_TOO_LARGE, "File too large (max 20MB)"));
         }
-        tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await.map_err(|e| internal(e))?;
+        tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await.map_err(internal)?;
     }
     Ok((path, filename))
 }
@@ -368,17 +384,22 @@ async fn login(State(s): State<AppState>, headers: axum::http::HeaderMap,
     if !safe_equal(password, &s.cfg.admin_password) {
         return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
-    let token = random_hex(32);
+    let token = match random_hex(32) {
+        Ok(t) => t,
+        Err(e) => return internal(e).into_response(),
+    };
     s.tokens.lock().unwrap().insert(token.clone(), now_ms() + TOKEN_TTL_MS);
     Json(json!({ "token": token, "expiresInMs": TOKEN_TTL_MS })).into_response()
 }
 
 async fn admin_songs(State(s): State<AppState>, headers: axum::http::HeaderMap) -> Response {
     if !require_admin(&s, &headers) { return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized").into_response(); }
-    let db = s.db.lock().unwrap();
-    let mut stmt = db.prepare("SELECT * FROM songs ORDER BY uploaded_at DESC").unwrap();
+    let db = db_lock(&s.db);
+    let mut stmt = match db.prepare("SELECT * FROM songs ORDER BY uploaded_at DESC") {
+        Ok(s) => s, Err(e) => return internal(e).into_response(),
+    };
     let cols: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
-    let rows = stmt.query_map([], |r| {
+    let rows = match stmt.query_map([], |r| {
         let mut obj = serde_json::Map::new();
         for (i, name) in cols.iter().enumerate() {
             obj.insert(name.clone(), match r.get_ref(i) {
@@ -391,18 +412,29 @@ async fn admin_songs(State(s): State<AppState>, headers: axum::http::HeaderMap) 
             });
         }
         Ok(Value::Object(obj))
-    }).unwrap().collect::<Result<Vec<_>, _>>();
+    }) {
+        Ok(rows) => rows.collect::<Result<Vec<_>, _>>(),
+        Err(e) => return internal(e).into_response(),
+    };
     match rows { Ok(v) => Json(json!({ "songs": v })).into_response(), Err(e) => internal(e).into_response() }
+}
+
+fn safe_catalog_filename(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains("..")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b' '))
 }
 
 async fn delete_song(State(s): State<AppState>, headers: axum::http::HeaderMap,
                      AxumPath(id): AxumPath<i64>) -> Response {
     if !require_admin(&s, &headers) { return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized").into_response(); }
-    let filename: Option<String> = s.db.lock().unwrap()
+    let filename: Option<String> = db_lock(&s.db)
         .query_row("SELECT filename FROM songs WHERE id = ?1", [id], |r| r.get(0)).optional().unwrap_or(None);
     let Some(filename) = filename else {
         return err_resp(StatusCode::NOT_FOUND, "Song not found").into_response();
     };
+    if !safe_catalog_filename(&filename) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Stored filename is unsafe").into_response();
+    }
     let deleted_dir = s.cfg.music_path.replace("music/", "deleted/");
     if deleted_dir == s.cfg.music_path {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "ORACLE_MUSIC_PATH does not contain a music/ segment").into_response();
@@ -414,13 +446,13 @@ async fn delete_song(State(s): State<AppState>, headers: axum::http::HeaderMap,
     } else {
         let remote = format!("mv {} {}", shq(&format!("{}{}", s.cfg.music_path, filename)),
             shq(&Path::new(&deleted_dir).join(&filename).to_string_lossy()));
-        run(&s.cfg, "ssh", &[s.cfg.ssh_host.clone(), remote]).await.map(|_| ())
+        run(&s.cfg, "ssh", &[s.cfg.ssh_host.clone(), remote], 120).await.map(|_| ())
     };
     if let Err(e) = move_result {
         eprintln!("Move error: {e}");
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Failed to move file to deleted folder").into_response();
     }
-    if let Err(e) = s.db.lock().unwrap().execute("DELETE FROM songs WHERE id = ?1", [id]) {
+    if let Err(e) = db_lock(&s.db).execute("DELETE FROM songs WHERE id = ?1", [id]) {
         eprintln!("DB delete error: {e}");
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "File moved but DB delete failed").into_response();
     }
@@ -433,12 +465,15 @@ async fn patch_song(State(s): State<AppState>, headers: axum::http::HeaderMap,
     let artist = body.get("artist").and_then(Value::as_str).unwrap_or("").to_string();
     let title = body.get("title").and_then(Value::as_str).unwrap_or("").to_string();
     if artist.is_empty() || title.is_empty() { return bad("Artist and title required").into_response(); }
-    let filename: Option<String> = s.db.lock().unwrap()
+    let filename: Option<String> = db_lock(&s.db)
         .query_row("SELECT filename FROM songs WHERE id = ?1", [id], |r| r.get(0)).optional().unwrap_or(None);
     let Some(filename) = filename else {
         return err_resp(StatusCode::NOT_FOUND, "Song not found").into_response();
     };
-    if let Err(e) = s.db.lock().unwrap().execute("UPDATE songs SET artist = ?1, title = ?2 WHERE id = ?3", params![artist, title, id]) {
+    if !safe_catalog_filename(&filename) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Stored filename is unsafe").into_response();
+    }
+    if let Err(e) = db_lock(&s.db).execute("UPDATE songs SET artist = ?1, title = ?2 WHERE id = ?3", params![artist, title, id]) {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
     }
     // Fire-and-forget ID3 sync on the remote host (as before).
@@ -448,22 +483,26 @@ async fn patch_song(State(s): State<AppState>, headers: axum::http::HeaderMap,
     tokio::spawn(async move {
         let (artist, title) = (spawn_artist, spawn_title);
         let target = format!("{}{}", cfg.music_path, filename);
-        let temp = format!("{}{}", cfg.music_path, format!("temp_{filename}"));
+        // Temp lives in normalized_dir (NOT music_path, where radio-source
+        // would scan a half-written file) and carries a .tmp suffix.
+        let temp = cfg.normalized_dir.join(format!("id3-{filename}.tmp"));
+        let temp_str = temp.to_string_lossy().into_owned();
         let result = if cfg.is_local() {
             async {
-                run(&cfg, &cfg.ffmpeg, &["-y".into(), "-i".into(), target.clone(), "-c".into(), "copy".into(),
+                let r = run(&cfg, &cfg.ffmpeg, &["-y".into(), "-i".into(), target.clone(), "-c".into(), "copy".into(),
                     "-map_metadata".into(), "-1".into(), "-metadata".into(), format!("artist={artist}"),
-                    "-metadata".into(), format!("title={title}"), temp.clone()]).await?;
+                    "-metadata".into(), format!("title={title}"), "-f".into(), "mp3".into(), temp_str.clone()], 120).await;
+                if let Err(e) = r { let _ = tokio::fs::remove_file(&temp).await; return Err(e); }
                 tokio::fs::rename(&temp, &target).await.map(|_| ()).map_err(|e| e.to_string())
             }.await
         } else {
-            let remote = format!("ffmpeg -y -i {} -c copy -map_metadata -1 -metadata artist={} -metadata title={} {} && mv {} {}",
-                shq(&target), shq(&artist), shq(&title), shq(&temp), shq(&temp), shq(&target));
-            run(&cfg, "ssh", &[cfg.ssh_host.clone(), remote]).await.map(|_| ())
+            let remote = format!("ffmpeg -y -i {} -c copy -map_metadata -1 -metadata artist={} -metadata title={} -f mp3 {} && mv {} {}",
+                shq(&target), shq(&artist), shq(&title), shq(&temp_str), shq(&temp_str), shq(&target));
+            run(&cfg, "ssh", &[cfg.ssh_host.clone(), remote], 120).await.map(|_| ())
         };
         match result {
             Ok(()) => eprintln!("ID3 updated for {filename}"),
-            Err(e) => eprintln!("ID3 sync failed for {filename}: {e}"),
+            Err(e) => { let _ = tokio::fs::remove_file(&temp).await; eprintln!("ID3 sync failed for {filename}: {e}"); }
         }
     });
     Json(json!({ "status": "updated", "artist": artist, "title": title })).into_response()
@@ -474,7 +513,10 @@ async fn upload_jingle(State(s): State<AppState>, headers: axum::http::HeaderMap
     if !require_admin(&s, &headers) { return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized").into_response(); }
     let mut staged: Option<(PathBuf, String)> = None;
     while let Some(field) = match mp.next_field().await {
-        Ok(f) => f, Err(e) => return bad(e.to_string()).into_response(),
+        Ok(f) => f, Err(e) => {
+            if let Some((p, _)) = &staged { let _ = tokio::fs::remove_file(p).await; }
+            return bad(e.to_string()).into_response();
+        }
     } {
         let mut field = field;
         if field.name().unwrap_or("") == "jingle" {
@@ -488,12 +530,12 @@ async fn upload_jingle(State(s): State<AppState>, headers: axum::http::HeaderMap
     };
     let safe: String = original_name.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
-        .collect::<String>().trim().split_whitespace().collect::<Vec<_>>().join(" ");
+        .collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
     if safe.is_empty() {
         let _ = tokio::fs::remove_file(&original_path).await;
         return bad("Invalid filename").into_response();
     }
-    let suffix = format!("{}-{}", now_ms(), &random_hex(3));
+    let suffix = format!("{}-{}", now_ms(), random_hex(3).unwrap_or_else(|_| "000".into()));
     let base = Path::new(&safe).file_stem().and_then(|v| v.to_str()).unwrap_or("jingle");
     let final_name = format!("{base}__{suffix}.mp3");
     let normalized = s.cfg.normalized_dir.join(&final_name);
@@ -525,19 +567,31 @@ struct SongOut {
 
 async fn list_songs(State(s): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Response {
     let search = q.get("q").cloned().unwrap_or_default();
-    let db = s.db.lock().unwrap();
+    let db = db_lock(&s.db);
     let result = if search.is_empty() {
-        let mut stmt = db.prepare(
+        let mut stmt = match db.prepare(
             "SELECT id, artist, title, source, uploaded_at, request_count, license_type, license_url, source_url, filename \
-             FROM songs ORDER BY source DESC, uploaded_at DESC").unwrap();
-        stmt.query_map([], song_row).unwrap().collect::<Result<Vec<_>, _>>()
+             FROM songs ORDER BY source DESC, uploaded_at DESC") {
+            Ok(s) => s, Err(e) => return internal(e).into_response(),
+        };
+        let rows_iter = stmt.query_map([], song_row);
+        match rows_iter {
+            Ok(rows) => rows.collect::<Result<Vec<_>, _>>(),
+            Err(e) => return internal(e).into_response(),
+        }
     } else {
         let like = format!("%{search}%");
-        let mut stmt = db.prepare(
+        let mut stmt = match db.prepare(
             "SELECT id, artist, title, source, uploaded_at, request_count, license_type, license_url, source_url, filename \
              FROM songs WHERE artist LIKE ?1 OR title LIKE ?1 OR filename LIKE ?1 \
-             ORDER BY source DESC, uploaded_at DESC").unwrap();
-        stmt.query_map([like], song_row).unwrap().collect::<Result<Vec<_>, _>>()
+             ORDER BY source DESC, uploaded_at DESC") {
+            Ok(s) => s, Err(e) => return internal(e).into_response(),
+        };
+        let rows_iter = stmt.query_map([like], song_row);
+        match rows_iter {
+            Ok(rows) => rows.collect::<Result<Vec<_>, _>>(),
+            Err(e) => return internal(e).into_response(),
+        }
     };
     match result {
         Ok(rows) => Json(json!({ "songs": rows })).into_response(),
@@ -573,12 +627,12 @@ async fn request_song(State(s): State<AppState>, headers: axum::http::HeaderMap,
     let Some(song_id) = song_id else {
         return bad("No song ID specified").into_response();
     };
-    let filename: Option<String> = s.db.lock().unwrap()
+    let filename: Option<String> = db_lock(&s.db)
         .query_row("SELECT filename FROM songs WHERE id = ?1", [song_id], |r| r.get(0)).optional().unwrap_or(None);
     let Some(filename) = filename else {
         return err_resp(StatusCode::NOT_FOUND, "Song not found").into_response();
     };
-    let _ = s.db.lock().unwrap().execute(
+    let _ = db_lock(&s.db).execute(
         "UPDATE songs SET request_count = request_count + 1, last_requested_at = CURRENT_TIMESTAMP WHERE id = ?1", [song_id]);
     match queue_song_on_oracle(&s.cfg, &format!("{}{}", s.cfg.music_path, filename)).await {
         Ok(response) => Json(json!({ "status": "queued", "response": response })).into_response(),
@@ -594,7 +648,10 @@ async fn upload_song(State(s): State<AppState>, headers: axum::http::HeaderMap,
     let (mut artist, mut title, mut license_type, mut source_url) = (String::new(), String::new(), String::new(), String::new());
     let mut staged: Option<PathBuf> = None;
     while let Some(field) = match mp.next_field().await {
-        Ok(f) => f, Err(e) => return bad(e.to_string()).into_response(),
+        Ok(f) => f, Err(e) => {
+            if let Some(p) = &staged { let _ = tokio::fs::remove_file(p).await; }
+            return bad(e.to_string()).into_response();
+        }
     } {
         let mut field = field;
         match field.name().unwrap_or("") {
@@ -616,6 +673,10 @@ async fn upload_song(State(s): State<AppState>, headers: axum::http::HeaderMap,
         let _ = tokio::fs::remove_file(&original_path).await;
         return bad("Artist and title cannot be empty").into_response();
     }
+    if safe_artist.chars().count() > 100 || safe_title.chars().count() > 100 {
+        let _ = tokio::fs::remove_file(&original_path).await;
+        return bad("Artist and title must be at most 100 characters").into_response();
+    }
     if !is_license_type(&license_type) {
         let _ = tokio::fs::remove_file(&original_path).await;
         return bad(format!("A valid license is required. Allowed: {LICENSE_LIST}")).into_response();
@@ -624,11 +685,15 @@ async fn upload_song(State(s): State<AppState>, headers: axum::http::HeaderMap,
         let raw = source_url.trim();
         if raw.starts_with("http://") || raw.starts_with("https://") { raw.to_string() } else { DEFAULT_SOURCE_URL.into() }
     };
-    let suffix = format!("{}-{}", now_ms(), &random_hex(3));
+    let suffix = format!("{}-{}", now_ms(), random_hex(3).unwrap_or_else(|_| "000".into()));
     let final_name = format!("{safe_artist} - {safe_title}__{suffix}.mp3");
     let normalized = s.cfg.normalized_dir.join(&final_name);
+    let validate = validate_audio(&s.cfg, &original_path).await;
+    if let Err(e) = validate {
+        let _ = tokio::fs::remove_file(&original_path).await;
+        return bad(e).into_response();
+    }
     let outcome = async {
-        validate_audio(&s.cfg, &original_path).await?;
         normalize(&s.cfg, &original_path, &normalized, &[
             ("title", safe_title.as_str()), ("artist", safe_artist.as_str()), ("album", "DoNotEn.tr"),
         ]).await?;
@@ -642,7 +707,7 @@ async fn upload_song(State(s): State<AppState>, headers: axum::http::HeaderMap,
         return internal(e).into_response();
     }
     let _ = tokio::fs::remove_file(&normalized).await;
-    match s.db.lock().unwrap().execute(
+    match db_lock(&s.db).execute(
         "INSERT INTO songs (filename, source, artist, title, uploaded_at, request_count, license_type, license_url, source_url) \
          VALUES (?1, 'uploaded', ?2, ?3, CURRENT_TIMESTAMP, 0, ?4, ?5, ?6)",
         params![final_name, safe_artist, safe_title, license_type, license_url(&license_type), safe_source_url]) {
@@ -674,10 +739,16 @@ fn row_json(r: &rusqlite::Row<'_>, cols: &[String]) -> rusqlite::Result<Value> {
 }
 
 async fn list_docket(State(s): State<AppState>) -> Response {
-    let db = s.db.lock().unwrap();
-    let mut stmt = db.prepare("SELECT * FROM docket ORDER BY created_at DESC").unwrap();
+    let db = db_lock(&s.db);
+    let mut stmt = match db.prepare("SELECT * FROM docket ORDER BY created_at DESC") {
+        Ok(s) => s, Err(e) => return internal(e).into_response(),
+    };
     let cols: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
-    match stmt.query_map([], |r| row_json(r, &cols)).unwrap().collect::<Result<Vec<_>, _>>() {
+    let rows_iter = stmt.query_map([], |r| row_json(r, &cols));
+    match match rows_iter {
+        Ok(rows) => rows.collect::<Result<Vec<_>, _>>(),
+        Err(e) => return internal(e).into_response(),
+    } {
         Ok(v) => Json(json!({ "laws": v })).into_response(),
         Err(e) => internal(e).into_response(),
     }
@@ -690,7 +761,7 @@ async fn add_docket(State(s): State<AppState>, headers: axum::http::HeaderMap, J
     if text.is_empty() || !matches!(status, "legalized" | "criminalized") {
         return bad("Invalid law or status").into_response();
     }
-    let db = s.db.lock().unwrap();
+    let db = db_lock(&s.db);
     match db.execute("INSERT INTO docket (text, status) VALUES (?1, ?2)", params![text, status]) {
         Ok(_) => Json(json!({ "id": db.last_insert_rowid(), "text": text, "status": status })).into_response(),
         Err(e) => internal(e).into_response(),
@@ -702,7 +773,7 @@ async fn patch_docket(State(s): State<AppState>, headers: axum::http::HeaderMap,
     if !require_admin(&s, &headers) { return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized").into_response(); }
     let status = body.get("status").and_then(Value::as_str).unwrap_or("");
     if !matches!(status, "legalized" | "criminalized") { return bad("Invalid status").into_response(); }
-    match s.db.lock().unwrap().execute("UPDATE docket SET status = ?1 WHERE id = ?2", params![status, id]) {
+    match db_lock(&s.db).execute("UPDATE docket SET status = ?1 WHERE id = ?2", params![status, id]) {
         Ok(_) => Json(json!({ "status": "updated" })).into_response(),
         Err(e) => internal(e).into_response(),
     }
@@ -710,17 +781,23 @@ async fn patch_docket(State(s): State<AppState>, headers: axum::http::HeaderMap,
 
 async fn delete_docket(State(s): State<AppState>, headers: axum::http::HeaderMap, AxumPath(id): AxumPath<i64>) -> Response {
     if !require_admin(&s, &headers) { return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized").into_response(); }
-    match s.db.lock().unwrap().execute("DELETE FROM docket WHERE id = ?1", [id]) {
+    match db_lock(&s.db).execute("DELETE FROM docket WHERE id = ?1", [id]) {
         Ok(_) => Json(json!({ "status": "deleted" })).into_response(),
         Err(e) => internal(e).into_response(),
     }
 }
 
 async fn list_news(State(s): State<AppState>) -> Response {
-    let db = s.db.lock().unwrap();
-    let mut stmt = db.prepare("SELECT * FROM news ORDER BY created_at DESC").unwrap();
+    let db = db_lock(&s.db);
+    let mut stmt = match db.prepare("SELECT * FROM news ORDER BY created_at DESC") {
+        Ok(s) => s, Err(e) => return internal(e).into_response(),
+    };
     let cols: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
-    match stmt.query_map([], |r| row_json(r, &cols)).unwrap().collect::<Result<Vec<_>, _>>() {
+    let rows_iter = stmt.query_map([], |r| row_json(r, &cols));
+    match match rows_iter {
+        Ok(rows) => rows.collect::<Result<Vec<_>, _>>(),
+        Err(e) => return internal(e).into_response(),
+    } {
         Ok(v) => Json(json!({ "news": v })).into_response(),
         Err(e) => internal(e).into_response(),
     }
@@ -730,7 +807,7 @@ async fn add_news(State(s): State<AppState>, headers: axum::http::HeaderMap, Jso
     if !require_admin(&s, &headers) { return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized").into_response(); }
     let text = body.get("text").and_then(Value::as_str).unwrap_or("").trim();
     if text.is_empty() { return bad("News text cannot be empty").into_response(); }
-    let db = s.db.lock().unwrap();
+    let db = db_lock(&s.db);
     match db.execute("INSERT INTO news (text) VALUES (?1)", [text]) {
         Ok(_) => Json(json!({ "id": db.last_insert_rowid(), "text": text })).into_response(),
         Err(e) => internal(e).into_response(),
@@ -739,7 +816,7 @@ async fn add_news(State(s): State<AppState>, headers: axum::http::HeaderMap, Jso
 
 async fn delete_news(State(s): State<AppState>, headers: axum::http::HeaderMap, AxumPath(id): AxumPath<i64>) -> Response {
     if !require_admin(&s, &headers) { return err_resp(StatusCode::UNAUTHORIZED, "Unauthorized").into_response(); }
-    match s.db.lock().unwrap().execute("DELETE FROM news WHERE id = ?1", [id]) {
+    match db_lock(&s.db).execute("DELETE FROM news WHERE id = ?1", [id]) {
         Ok(_) => Json(json!({ "deleted": id })).into_response(),
         Err(e) => internal(e).into_response(),
     }
@@ -761,7 +838,7 @@ async fn fetch_now_playing(cfg: &Config) -> Result<Value, String> {
         let Some((addr, path)) = http::parse_http_url(&cfg.now_playing_url) else {
             return Err("bad NOW_PLAYING_URL".into());
         };
-        let resp: HttpResponse = http::request(addr, "GET", &path, &[], &[], Some(Duration::from_secs(5))).await
+        let resp: HttpResponse = http::request(&addr, "GET", &path, &[], &[], Some(Duration::from_secs(5))).await
             .map_err(|e| e.to_string())?;
         if !(200..300).contains(&resp.status) { return Err(format!("status {}", resp.status)); }
         let mut bytes = Vec::new();
@@ -855,11 +932,19 @@ fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() {
+fn main() {
+    // Single-threaded startup first (Config::from_env loads .env via
+    // std::env::set_var), then build the Tokio runtime.
     let root = std::env::var("RADIO_ROOT").map(PathBuf::from)
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let cfg = Config::from_env(root);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2).enable_all()
+        .build().expect("tokio runtime");
+    runtime.block_on(async move { serve(cfg).await });
+}
+
+async fn serve(cfg: Config) {
     for d in [&cfg.upload_dir, &cfg.normalized_dir] {
         std::fs::create_dir_all(d).unwrap_or_else(|e| panic!("cannot create {d:?}: {e}"));
     }
@@ -881,9 +966,56 @@ async fn main() {
             }
         });
     }
+    // Sweep stale staging / normalized leftovers (>1 h) hourly.
+    {
+        let cfg = cfg.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                for dir in [&cfg.upload_dir, &cfg.normalized_dir] {
+                    if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
+                        while let Ok(Some(e)) = rd.next_entry().await {
+                            let stale = e.metadata().await.ok()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.elapsed().ok())
+                                .map(|d| d > Duration::from_secs(3600)).unwrap_or(false);
+                            if stale { let _ = tokio::fs::remove_file(e.path()).await; }
+                        }
+                    }
+                }
+            }
+        });
+    }
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr).await
         .unwrap_or_else(|e| panic!("cannot bind {}: {e}", cfg.bind_addr));
     eprintln!("DoNotEn.tr radio backend (Rust) on {}", cfg.bind_addr);
     axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>())
         .await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_normalization() {
+        assert_eq!(ensure_trailing_slash("/home/ubuntu/radio/music".into()), "/home/ubuntu/radio/music/");
+        assert_eq!(ensure_trailing_slash("/home/ubuntu/radio/music/".into()), "/home/ubuntu/radio/music/");
+    }
+
+    #[test]
+    fn safe_equal_cases() {
+        assert!(safe_equal("hunter2", "hunter2"));
+        assert!(!safe_equal("hunter2", "hunter3"));
+        assert!(!safe_equal("hunter2", "hunter")); // different length
+        assert!(!safe_equal("", "x"));
+        assert!(safe_equal("", ""));
+    }
+
+    #[test]
+    fn sanitize_field_strips_metacharacters() {
+        assert_eq!(sanitize_field("AC/DC; rm -rf /"), "ACDC rm -rf");
+        assert_eq!(sanitize_field("  Björk  "), "Björk");
+        assert_eq!(sanitize_field("a=b+c"), "abc");
+    }
 }

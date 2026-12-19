@@ -21,6 +21,10 @@ Environment=ICECAST_MOUNT=/stream.mp3
 # Put the Icecast source password here (same value as <source-password>
 # in /etc/icecast2/icecast.xml) — the binary refuses to start without it.
 Environment=ICECAST_SOURCE_PASSWORD=<from /etc/icecast2/icecast.xml>
+# Admin credentials for the /admin/metadata API (title publishing).
+# Without these, status-json.xsl never shows the current track.
+Environment=ICECAST_ADMIN_USER=admin
+Environment=ICECAST_ADMIN_PASSWORD=<from /etc/icecast2/icecast.xml>
 Environment=TELNET_BIND_ADDR=10.8.0.1:1234
 ExecStart=/opt/ssh-club-messageboard/radio-source/target/release/radio-source
 Restart=always

@@ -23,9 +23,10 @@ never compiled on the remote.
   admin metadata API (`mode=updinfo&song=…`) on each track change — that's
   what makes `status-json.xsl` show the title (ICY blocks alone don't).
 - Re-encodes each track to MP3 192k / 44.1 kHz / stereo with ffmpeg
-  (single thread) and pushes to Icecast as an HTTP source, inserting ICY
-  metadata blocks at MP3 frame boundaries, **paced to realtime** so the
-  source never runs ahead into Icecast's queue.
+  (single thread) and pushes raw audio frames to Icecast as an HTTP
+  source, **paced to realtime** so the source never runs ahead into
+  Icecast's queue. (No ICY metadata blocks are pushed by the source —
+  they leak into plain browser requests; titles go via the admin API.)
 
 Not replicated (deliberately — nothing used them): `placeholders/`,
 `fugzy_voicelines/`, telnet admin commands other than `user_requests.push`.

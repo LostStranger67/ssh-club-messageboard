@@ -41,6 +41,7 @@ an optional **secondary file store** on the main machine.
 | `STORAGE_CACHE_WRITE_THROUGH` | `true` | Cache secondary misses into the primary while streaming them |
 | `STORAGE_PUSH_ON_UPLOAD` | `true` | Push fresh uploads to the secondary in the background |
 | `STORAGE_CACHE_MIN_AGE_SECS` | `60` | Never evict files younger than this |
+| `STORAGE_EVICT_WITHOUT_SECONDARY` | `false` | With no secondary configured, eviction deletes the only copy — opt in explicitly if you want that |
 | `STORAGE_SECONDARY_TIMEOUT_SECS` | `30` | Secondary request timeout |
 | `STORAGE_SECONDARY_AUTH_HEADER` / `_VALUE` | unset | e.g. `Authorization` / `Bearer …` (or `STORAGE_SECONDARY_BEARER_TOKEN`) |
 
@@ -48,11 +49,13 @@ Behaviour:
 
 - **Hit** → stream from the primary, refresh its mtime (LRU touch).
 - **Miss** → fetch from the secondary, stream to the client (Range
-  forwarded), and tee the bytes into a `.fill-*` staging file that a
-  sweeper promotes into the primary once writes go quiet.
+  forwarded), and tee the bytes into a unique `.fill-*` temp file that is
+  promoted into the primary only on verified EOF (byte count matches
+  `Content-Length`); aborts and disconnects delete the temp file.
 - **Eviction** (primary over cap) → oldest files are pushed to the
-  secondary first; only a successful push (or no secondary configured)
-  allows the local delete, so eviction never loses data.
+  secondary first; only a successful push allows the local delete, so
+  eviction never loses data. With no secondary configured, eviction is
+  disabled unless `STORAGE_EVICT_WITHOUT_SECONDARY=true`.
 - **Uploads** → land in the primary immediately, pushed to the secondary
   in the background; startup backfills any primary file the secondary
   doesn't have yet (HEAD probe, then PUT).
