@@ -8,8 +8,8 @@
 //!     Rust radio backend already speaks)
 //!   * reads ID3 artist/title via ffprobe (fallback "Unknown")
 //!   * re-encodes each track to MP3 192k/stereo with ffmpeg and pushes it
-//!     to Icecast as an HTTP source, inserting ICY metadata blocks at MP3
-//!     frame boundaries
+//!     as a raw audio HTTP source to Icecast (metadata goes via the
+//!     Icecast admin API, not inline ICY blocks)
 //!
 //! Icecast stays as the distributor (nginx /stream + /status-json.xsl are
 //! untouched). Memory: this binary + one ffmpeg child (~5–25 MiB total)
@@ -213,18 +213,12 @@ async fn handle_request(cfg: &Config, queue: &Arc<Mutex<Queue>>, line: &str) -> 
 }
 
 // ---------------------------------------------------------------------------
-// Icecast source push with ICY metadata at MP3 frame boundaries
+// Icecast source push (raw audio only — no ICY metadata blocks here).
+// Icecast expects a raw audio stream from its source and injects metadata
+// itself for listeners that request it; blocks pushed by the source leak
+// into plain browser requests as junk bytes that strict demuxers (Chrome)
+// refuse to play. Titles are published via the admin API instead.
 // ---------------------------------------------------------------------------
-
-const META_INTERVAL: usize = 8192; // icy-meta-data value (bytes of audio)
-
-fn icy_block(title: &str) -> Vec<u8> {
-    let mut text = format!("StreamTitle='{title}';");
-    while text.len() % 16 != 0 { text.push(' '); }
-    let mut out = vec![(text.len() / 16) as u8];
-    out.extend_from_slice(text.as_bytes());
-    out
-}
 
 /// Length of the MP3 frame starting at `buf[0..2]` (sync), or None if this
 /// is not a MPEG-1 Layer III frame. ffmpeg output is always that.
@@ -291,7 +285,6 @@ async fn connect_icecast(cfg: &Config) -> Result<TcpStream, String> {
          icy-genre: Various\r\n\
          icy-description: Example Liquidsoap + Icecast stream\r\n\
          icy-pub: 0\r\n\
-         icy-meta-data: {META_INTERVAL}\r\n\
          Connection: close\r\n\r\n",
         cfg.icecast_mount, cfg.icecast,
         basic_auth(&format!("source:{}", cfg.icecast_password)));
@@ -329,24 +322,18 @@ fn basic_auth(credentials: &str) -> String {
     out
 }
 
-/// Stream one track's ffmpeg stdout into the icecast connection, inserting
-/// an ICY metadata block before the first frame and every META_INTERVAL
-/// bytes of audio thereafter, only at MP3 frame boundaries. Frames are
-/// paced to realtime (1152 samples per MPEG-1 Layer III frame) so the
-/// source never runs ahead of the broadcast into Icecast's queue.
-async fn play_track(cfg: &Config, stream: &mut TcpStream, path: &Path, title: &str) -> Result<(), String> {
+/// Stream one track's ffmpeg stdout into the icecast connection, writing
+/// raw audio only. Frames are paced to realtime (1152 samples per
+/// MPEG-1 Layer III frame) so the source never runs ahead of the
+/// broadcast into Icecast's queue.
+async fn play_track(cfg: &Config, stream: &mut TcpStream, path: &Path, _title: &str) -> Result<(), String> {
     let mut child = tokio::process::Command::new(&cfg.ffmpeg)
         .args(["-y", "-i", &path.to_string_lossy(), "-f", "mp3",
                "-b:a", &cfg.bitrate, "-ar", &cfg.sample_rate, "-ac", "2", "-threads", "1", "-"])
         .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null())
         .spawn().map_err(|e| e.to_string())?;
     let mut out = child.stdout.take().ok_or("no ffmpeg stdout")?;
-    // No metadata block before the first audio byte: Icecast counts
-    // metadata intervals from the stream start and drops the status
-    // title if a block arrives before any audio. First block goes out
-    // once META_INTERVAL bytes of audio have been written (below).
     let mut carry: Vec<u8> = Vec::new();
-    let mut since_meta = 0usize;
     let mut played_samples: u64 = 0;
     let mut started: Option<tokio::time::Instant> = None;
     let mut chunk = [0u8; 16384];
@@ -370,12 +357,7 @@ async fn play_track(cfg: &Config, stream: &mut TcpStream, path: &Path, title: &s
             }
             let Some(len) = frame_len(&carry) else { break };
             if carry.len() < len { break; }
-            if since_meta >= META_INTERVAL {
-                stream.write_all(&icy_block(title)).await.map_err(|e| e.to_string())?;
-                since_meta = 0;
-            }
             stream.write_all(&carry[..len]).await.map_err(|e| e.to_string())?;
-            since_meta += len;
             carry.drain(..len);
             // Pace: MPEG-1 Layer III frames carry 1152 samples.
             played_samples += 1152;

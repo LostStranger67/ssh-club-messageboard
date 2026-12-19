@@ -24,96 +24,88 @@ document.addEventListener('DOMContentLoaded', () => {
     const canvas = document.getElementById('visualizer');
     const ctx = canvas.getContext('2d');
     const streamUrl = '/stream';
-
     const audioEl = document.getElementById('stream-audio');
-    let audioCtx = null;
-    let analyser = null;
-    let source = null;
-    let animFrame = null;
-    // Playback intent + retry state for the live stream. Live streams
-    // hiccup (network blip, proxy timeout); a single play() attempt
-    // that rejects used to leave the player dead, so reconnect with
-    // exponential backoff until it sticks or attempts run out.
-    let intendedPlay = false;
-    let retryCount = 0;
-    let retryTimer = null;
-    let watchdogTimer = null;
-    const MAX_RETRIES = 6;
-    const MAX_BACKOFF_MS = 10000;
+    let audioCtx = null, analyser = null, source = null, animFrame = null;
+    let intendedPlay = false, retryCount = 0, retryTimer = null, watchdogTimer = null;
+    let startAttemptId = 0;
+    const MAX_RETRIES = 6, MAX_BACKOFF_MS = 10000;
+    const WATCHDOG_MS = 8000;
 
-    function sliderToVolume(sliderVal) {
-        return Math.pow(sliderVal / 100, 2);
-    }
+    function sliderToVolume(v) { return Math.pow(v / 100, 2); }
 
     volumeSlider.addEventListener('input', () => {
-        const vol = volumeSlider.value;
-        localStorage.setItem('radio-volume', vol);
-        audioEl.volume = sliderToVolume(parseInt(vol, 10));
+        localStorage.setItem('radio-volume', volumeSlider.value);
+        audioEl.volume = sliderToVolume(parseInt(volumeSlider.value, 10));
     });
-
-    // Native <audio> for the live stream. Howler gated playback on
-    // `canplaythrough`, which a never-ending Icecast stream may never
-    // fire, so PLAY appeared to do nothing. A plain audio element
-    // starts on play() as soon as data is buffered.
     audioEl.volume = sliderToVolume(parseInt(volumeSlider.value, 10));
 
-    function setupAudioContext() {
-        if (audioCtx) return;
-        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 256;
-    }
-
-    function connectAnalyser() {
-        // Visualizer only: never let it break playback. createMediaElementSource
-        // may only be called once per element; the element is never replaced.
+    function ensureAudioGraph() {
+        if (audioCtx) return true;
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return false;
         try {
-            if (analyser && !source) {
-                source = audioCtx.createMediaElementSource(audioEl);
-                source.connect(analyser);
-                analyser.connect(audioCtx.destination);
-            }
+            audioCtx = new AudioCtx();
+            analyser = audioCtx.createAnalyser();
+            analyser.fftSize = 256;
+            // Connect once up front while inside the user gesture handler
+            source = audioCtx.createMediaElementSource(audioEl);
+            source.connect(analyser);
+            analyser.connect(audioCtx.destination);
+            return true;
         } catch (err) {
-            console.warn('Visualizer unavailable:', err);
+            console.warn('Visualizer unavailable (falling back to native audio):', err);
+            audioCtx = null;
+            analyser = null;
+            source = null;
+            return false;
         }
     }
 
-    function resizeCanvas() {
-        canvas.width = playVisualizerArea.clientWidth;
-        canvas.height = playVisualizerArea.clientHeight;
-    }
-
     function drawVisualizer() {
+        if (!analyser || !intendedPlay) { animFrame = null; return; }
         resizeCanvas();
         const bufLen = analyser.frequencyBinCount;
         const data = new Uint8Array(bufLen);
-
-        animFrame = requestAnimationFrame(drawVisualizer);
+        const barColor = getComputedStyle(document.documentElement)
+            .getPropertyValue('--color-accent-bright').trim() || '#00f000';
 
         analyser.getByteFrequencyData(data);
         ctx.clearRect(0, 0, canvas.width, canvas.height);
 
         const barW = (canvas.width / bufLen) * 2.5;
+        ctx.fillStyle = barColor;
         let x = 0;
-
         for (let i = 0; i < bufLen; i++) {
             const barH = (data[i] / 255) * canvas.height;
-            ctx.fillStyle = getComputedStyle(document.documentElement)
-                .getPropertyValue('--color-accent-bright').trim() || '#00f000';
             ctx.fillRect(x, canvas.height - barH, barW, barH);
             x += barW + 1;
+        }
+        animFrame = requestAnimationFrame(drawVisualizer);
+    }
+
+    function startVisualizerLoop() {
+        if (analyser && animFrame === null) {
+            drawVisualizer();
+        }
+    }
+
+    function stopVisualizerLoop() {
+        if (animFrame !== null) {
+            cancelAnimationFrame(animFrame);
+            animFrame = null;
         }
     }
 
     function showVisualizer() {
         playPauseBtn.style.display = 'none';
         canvas.style.display = 'block';
+        startVisualizerLoop();
     }
 
     function showPlayButton() {
         playPauseBtn.style.display = '';
         canvas.style.display = 'none';
-        if (animFrame) cancelAnimationFrame(animFrame);
+        stopVisualizerLoop();
     }
 
     function clearRetryTimers() {
@@ -121,9 +113,25 @@ document.addEventListener('DOMContentLoaded', () => {
         if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; }
     }
 
+    function armWatchdog() {
+        if (watchdogTimer) clearTimeout(watchdogTimer);
+        watchdogTimer = setTimeout(() => {
+            watchdogTimer = null;
+            if (!intendedPlay) return;
+            // Only retry if the element actually stopped progressing
+            if (audioEl.paused || audioEl.readyState < 3) {
+                scheduleRetry();
+            }
+        }, WATCHDOG_MS);
+    }
+
     function giveUp() {
         intendedPlay = false;
+        startAttemptId++;
         clearRetryTimers();
+        audioEl.pause();
+        audioEl.removeAttribute('src');
+        audioEl.load();
         showPlayButton();
     }
 
@@ -132,7 +140,6 @@ document.addEventListener('DOMContentLoaded', () => {
         if (retryCount >= MAX_RETRIES) { giveUp(); return; }
         const delay = Math.min(1000 * Math.pow(2, retryCount), MAX_BACKOFF_MS);
         retryCount++;
-        console.warn(`Stream hiccup — reconnecting in ${delay}ms (attempt ${retryCount}/${MAX_RETRIES})`);
         retryTimer = setTimeout(() => {
             retryTimer = null;
             if (intendedPlay) startStream();
@@ -141,63 +148,80 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function startStream() {
         intendedPlay = true;
-        // Just point the element at a fresh live-edge URL. Do NOT
-        // pause()/load() first: Chrome rejects play() with AbortError
-        // when load() races a pending play, and our own pause/error
-        // listeners would self-trigger retries. Setting src replaces
-        // any previous source on its own.
+        const attemptId = ++startAttemptId;
+        clearRetryTimers();
+
         audioEl.volume = sliderToVolume(parseInt(volumeSlider.value, 10));
         audioEl.src = streamUrl + '?_=' + Date.now();
-        audioEl.load();
-        showVisualizer();
-        audioEl.play().then(() => {
-            retryCount = 0;
-            clearRetryTimers();
-        }).catch((err) => {
-            console.warn('Stream play() failed:', err.name, err.message);
-            scheduleRetry();
-        });
+        // No manual audioEl.load() here; setting src already triggers loading.
+
+        const playPromise = audioEl.play();
+        armWatchdog();
+
+        if (playPromise && typeof playPromise.then === 'function') {
+            playPromise
+                .then(() => {
+                    if (attemptId !== startAttemptId || !intendedPlay) return;
+                    // Only confirm UI change once play() actually resolves
+                    showVisualizer();
+                })
+                .catch((err) => {
+                    if (attemptId !== startAttemptId || !intendedPlay) return;
+                    // Ignore AbortError from a newer load/stop
+                    if (err.name === 'AbortError') return;
+                    // NotAllowedError requires a fresh user click; do not retry blindly
+                    if (err.name === 'NotAllowedError') {
+                        console.warn('Autoplay blocked; waiting for user gesture.');
+                        giveUp();
+                        return;
+                    }
+                    console.warn('Stream play() failed:', err.name, err.message);
+                    scheduleRetry();
+                });
+        }
     }
 
     function stopStream() {
         intendedPlay = false;
+        startAttemptId++;
         clearRetryTimers();
         audioEl.pause();
+        // Close the live HTTP connection so resuming later doesn't play stale buffered audio
+        audioEl.removeAttribute('src');
+        audioEl.load();
         showPlayButton();
     }
 
-    // A hiccup surfaces as error, stalled, or a long waiting period.
-    // (No 'pause' trigger: pause fires legitimately during source
-    // resets and would self-trigger retries.)
-    audioEl.addEventListener('error', () => { if (intendedPlay) scheduleRetry(); else showPlayButton(); });
-    audioEl.addEventListener('stalled', () => { if (intendedPlay) scheduleRetry(); });
-    audioEl.addEventListener('waiting', () => {
-        // Only retry if we are still stuck after a grace period.
-        if (!intendedPlay || watchdogTimer) return;
-        watchdogTimer = setTimeout(() => {
-            watchdogTimer = null;
-            if (intendedPlay && audioEl.paused) scheduleRetry();
-        }, 5000);
+    audioEl.addEventListener('error', () => {
+        // Ignore errors fired while intentionally stopped or when src was cleared
+        if (!intendedPlay || !audioEl.getAttribute('src')) return;
+        scheduleRetry();
     });
-    // Visualizer hooks in only once the element is actually playing.
+
+    // Treat 'waiting' and 'stalled' as soft signals: give the browser time to recover via watchdog
+    audioEl.addEventListener('stalled', () => {
+        if (intendedPlay) armWatchdog();
+    });
+    audioEl.addEventListener('waiting', () => {
+        if (intendedPlay) armWatchdog();
+    });
+
     audioEl.addEventListener('playing', () => {
         if (!intendedPlay) return;
-        connectAnalyser();
-        if (analyser) drawVisualizer();
+        retryCount = 0;
+        clearRetryTimers();
+        showVisualizer();
     });
 
     playPauseBtn.addEventListener('click', () => {
-        // Toggle: stop if playing, otherwise start fresh at the live edge
-        if (!audioEl.paused && !audioEl.ended) { stopStream(); return; }
+        if (intendedPlay) {
+            stopStream();
+            return;
+        }
         retryCount = 0;
         clearRetryTimers();
-        try {
-            setupAudioContext();
-            if (audioCtx.state === 'suspended') audioCtx.resume();
-        } catch (err) {
-            // AudioContext is only for the visualizer; play without it.
-            console.warn('AudioContext unavailable, playing without visualizer:', err);
-            analyser = null;
+        if (ensureAudioGraph() && audioCtx.state === 'suspended') {
+            audioCtx.resume().catch((err) => console.warn('AudioContext resume failed:', err));
         }
         startStream();
     });
