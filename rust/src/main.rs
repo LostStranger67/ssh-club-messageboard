@@ -186,6 +186,88 @@ fn sniff_type(head: &[u8]) -> Option<(&'static str, &'static str)> {
     None
 }
 
+#[derive(Debug, Deserialize)]
+struct MediaStream {
+    codec_type: Option<String>,
+    codec_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MediaProbe {
+    streams: Vec<MediaStream>,
+}
+
+/// Codecs that current desktop/mobile browsers can reliably play in each
+/// container. Other accepted formats retain their existing behavior.
+fn codec_supported(mime: &str, stream: &MediaStream) -> bool {
+    let Some(kind) = stream.codec_type.as_deref() else { return true };
+    if !matches!(kind, "audio" | "video") { return true; }
+    let Some(codec) = stream.codec_name.as_deref() else { return false };
+    match (mime, kind) {
+        ("video/mp4", "video") => codec == "h264",
+        ("video/mp4", "audio") => matches!(codec, "aac" | "mp3"),
+        ("video/webm", "video") => matches!(codec, "vp8" | "vp9" | "av1"),
+        ("video/webm", "audio") => matches!(codec, "vorbis" | "opus"),
+        _ => true,
+    }
+}
+
+fn unsupported_codec(mime: &str, streams: &[MediaStream]) -> Option<String> {
+    streams.iter().find_map(|stream| {
+        let kind = stream.codec_type.as_deref()?;
+        if !matches!(kind, "audio" | "video") || codec_supported(mime, stream) { return None; }
+        let codec = stream.codec_name.as_deref().unwrap_or("unknown");
+        let supported = match (mime, kind) {
+            ("video/mp4", "video") => "H.264",
+            ("video/mp4", "audio") => "AAC or MP3",
+            ("video/webm", "video") => "VP8, VP9, or AV1",
+            ("video/webm", "audio") => "Vorbis or Opus",
+            _ => return None,
+        };
+        Some(format!("Unsupported {kind} codec '{codec}' for {mime}; supported codecs: {supported}"))
+    })
+}
+
+static MEDIA_PROBE_SEM: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(2));
+
+/// Inspect container streams without decoding or re-encoding them. MP4 and
+/// WebM are fail-closed: if ffprobe cannot establish the codecs, do not publish
+/// a file that may be unplayable in the browser.
+async fn validate_codecs(cfg: &Config, input: &Path, mime: &str) -> Result<(), String> {
+    if !matches!(mime, "video/mp4" | "video/webm") { return Ok(()); }
+    let _permit = MEDIA_PROBE_SEM.acquire().await
+        .map_err(|_| "Media codec probe is unavailable".to_string())?;
+    let input = input.to_string_lossy().into_owned();
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::process::Command::new(&cfg.ffprobe_path)
+            .args(["-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "json", input.as_str()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    ).await;
+    let output = match output {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => return Err(format!("Could not run ffprobe: {e}")),
+        Err(_) => return Err("Timed out while inspecting media codecs".into()),
+    };
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        eprintln!("[media] ffprobe failed for {input}: {}", detail.trim());
+        return Err("Could not inspect media codecs".into());
+    }
+    let probe: MediaProbe = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Could not parse media codec probe: {e}"))?;
+    if probe.streams.is_empty() {
+        return Err("No audio or video streams found".into());
+    }
+    if let Some(error) = unsupported_codec(mime, &probe.streams) { return Err(error); }
+    Ok(())
+}
+
 fn sanitize_stem(name: &str) -> String {
     let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let s: String = stem.chars()
@@ -413,6 +495,11 @@ async fn prepare_message(state: &AppState, mut multipart: Multipart) -> Result<P
             let _ = tokio::fs::remove_file(&staged_path).await;
             return Err(PrepError::Bad("Invalid file type.".into()));
         };
+        drop(f);
+        if let Err(message) = validate_codecs(&state.cfg, &staged_path, mime).await {
+            let _ = tokio::fs::remove_file(&staged_path).await;
+            return Err(PrepError::Bad(message));
+        }
         let seq = UPLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let base = format!("{}-{}-{seq}", sanitize_stem(&orig_name), now_epoch_ms());
         let final_name = format!("{base}.{ext}");
@@ -1087,5 +1174,33 @@ mod tests {
         assert_eq!(sniff_type(&[0xFF, 0xFB, 0x90, 0x00]), Some(("audio/mpeg", "mp3")));
         assert_eq!(sniff_type(&[0xFF, 0xE0, 0x00, 0x10]), None);
         assert_eq!(sniff_type(b"ID3\x04\x00\x00"), Some(("audio/mpeg", "mp3")));
+    }
+
+    #[test]
+    fn codec_validation_cases() {
+        let stream = |kind: &str, codec: &str| MediaStream {
+            codec_type: Some(kind.into()),
+            codec_name: Some(codec.into()),
+        };
+        assert!(unsupported_codec("video/mp4", &[
+            stream("video", "h264"), stream("audio", "aac"),
+        ]).is_none());
+        let error = unsupported_codec("video/mp4", &[
+            stream("video", "mpeg4"), stream("audio", "aac"),
+        ]).unwrap();
+        assert!(error.contains("mpeg4"));
+        assert!(error.contains("H.264"));
+        // An audio-only MP4 is still a valid upload.
+        assert!(unsupported_codec("video/mp4", &[stream("audio", "aac")]).is_none());
+        assert!(unsupported_codec("video/mp4", &[stream("audio", "ac3")]).is_some());
+        assert!(unsupported_codec("video/webm", &[
+            stream("video", "vp9"), stream("audio", "opus"),
+        ]).is_none());
+        assert!(unsupported_codec("video/webm", &[stream("video", "mpeg4")]).is_some());
+
+        let probe: MediaProbe = serde_json::from_str(
+            r#"{"streams":[{"codec_name":"mpeg4","codec_type":"video"},{"codec_name":"aac","codec_type":"audio"}]}"#,
+        ).unwrap();
+        assert!(unsupported_codec("video/mp4", &probe.streams).is_some());
     }
 }

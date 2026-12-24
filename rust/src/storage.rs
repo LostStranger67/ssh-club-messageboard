@@ -116,6 +116,7 @@ mod tests {
             salt: "test".into(),
             thread_limit: 20, wall_width: 200, wall_height: 55,
             ffmpeg_path: "ffmpeg".into(),
+            ffprobe_path: "ffprobe".into(),
             radio_addr: "127.0.0.1:3456".into(),
             icecast_url: "http://127.0.0.1:8000/stream".into(),
             secondary: Some(SecondaryConfig {

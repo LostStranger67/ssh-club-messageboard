@@ -128,6 +128,7 @@ pub struct Config {
     pub wall_width: i64,
     pub wall_height: i64,
     pub ffmpeg_path: String,
+    pub ffprobe_path: String,
     pub radio_addr: String, // authority host[:port] for the radio backend
     pub icecast_url: String,
     pub secondary: Option<SecondaryConfig>,
@@ -173,6 +174,7 @@ impl Config {
             wall_width,
             wall_height,
             ffmpeg_path: env("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".into()),
+            ffprobe_path: env("FFPROBE_PATH").unwrap_or_else(|| "ffprobe".into()),
             radio_addr,
             icecast_url: env("ICECAST_STREAM_URL").unwrap_or_else(|| "http://127.0.0.1:8000/stream".into()),
             secondary,

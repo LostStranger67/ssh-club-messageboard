@@ -12,7 +12,9 @@ The target is the resource-constrained reverse-proxy host. Measured on a
 dev box: ~3.1 MiB release binary, ~6 MiB RSS idle, 2 Tokio worker threads,
 one serialized SQLite connection (WAL, 2 MiB page cache, no mmap).
 No Node runtime, no libvips/sharp, no bundled ffmpeg binary — thumbnails
-shell out to the system `ffmpeg` (argv array, never a shell).
+shell out to the system `ffmpeg` (argv array, never a shell). MP4/WebM
+uploads are inspected with `ffprobe` and rejected unless their codecs are
+browser-compatible; the server does not re-encode uploads.
 
 ## Build & run
 
@@ -21,12 +23,21 @@ cd rust && cargo build --release
 MESSAGEBOARD_ROOT=/path/to/repo ./target/release/messageboard
 ```
 
+`FFPROBE_PATH` defaults to `ffprobe` and can override the probe binary.
 `MESSAGEBOARD_ROOT` defaults to the working directory; `.env` is loaded
 from there (existing environment variables win). `BIND_ADDR` defaults to
 `127.0.0.1:$PORT` (3000) — on the proxy host that is exactly what the
 reverse proxy needs; set it explicitly if you want the old WireGuard
 bind. `DATABASE_PATH` defaults to `$MESSAGEBOARD_ROOT/messageboard.db`
 and is opened in place, so a cutover is: stop Node, start Rust.
+
+## Codec validation
+
+MP4 uploads accept H.264 video with AAC or MP3 audio. WebM uploads accept
+VP8, VP9, or AV1 video with Vorbis or Opus audio. Audio-only MP4/WebM files
+are allowed. A failed or timed-out probe rejects the upload before it is
+promoted to public storage. Other accepted image/audio formats keep their
+existing behavior.
 
 ## Tiered upload storage
 
